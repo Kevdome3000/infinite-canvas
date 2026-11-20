@@ -250,3 +250,31 @@ High-DPI precision, controlled native brush speed, physical pen pressure, CJK
 candidate-list/codepoint preservation, unavailable lasso UI, total native draw-count
 measurement and physical mid-drag Escape remain recorded limitations. New upstream
 code or browser tests alone do not close these physical acceptance gaps.
+
+## November20 local glyph-lifetime source checkpoint
+
+Frozen upstream `d17a7fc8c4d1ec3bacc956ce43168736b0fa9e09` is reconciled on
+`sync/upstream` from published review `959ebd7a5b73c519e294c560c526797fc792d0b5`.
+The registered Core/old-lesson retirement remains; shared glyph/mixed fixtures
+exercise all supported ECS cases and reject unsupported Core requests. Exact
+Core-only reference suites are not passing fork tests. No optional renderer
+mode is enabled by this checkpoint.
+
+The immutable two-snapshot atlas path worsened existing material-binding cache
+retention during three-set text churn. A real SDF/GlyphManager/RenderCache test
+with a fake GPU boundary reproduced it; a separate exact959 source/archive
+control plateaued after warmup while the unfixed candidate continued retaining
+bindings. Acquire the replacement first and release the prior binding only when
+the identity changes; allocation failure and unchanged-material reuse retain
+the prior binding. Shared peers remain live. Behavioral controls and their raw
+Red/Green receipts remain in the November20 local-review QA run.
+
+This is a local source checkpoint, not engine/consumer acceptance or publication.
+Focused glyph, retained ECS curve and discovery/lint checks passed; full package,
+patch, renderer/browser, coverage and security qualification remain separately
+recorded by the orchestrator. Xcode/current native/icon validation remains
+owner-skipped/unverified. No native/auth, old security selector, integration,
+release, deployment or public-issue authority follows. Upstream benchmark
+measurements are reference claims, not fresh fork measurements. The consumer
+pin may advance locally only with exact ancestry and its own superseding ADR;
+a consumer depending on this unpublished commit must remain unpublished.

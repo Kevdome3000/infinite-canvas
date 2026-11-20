@@ -381,9 +381,9 @@ canvas releases all of its own native resources.
 The Tolaria fork intentionally retires `packages/core` and old lesson packages
 (`fork-removed-core-lessons` in the consumer's sync manifest). Source remains
 available upstream; this fork does not certify those targets. The newly imported
-`core-path-instances` and `path-instancing-demo` browser cases and HTML entrypoints
-are retained as reference material and excluded explicitly from the supported
-Chromium/WebKit fixture selection. The latter demo's shared Vue component also
+`core-path-instances`, `path-instancing-demo` and `core-text-lifetime` browser
+cases and HTML entrypoints are retained as reference material and excluded
+explicitly from the supported Chromium/WebKit fixture selection. The latter demo's shared Vue component also
 imports Core. The corresponding Core unit/benchmark and full documentation-site
 build are not covered by ECS/browser acceptance; they are unverified, not passing.
 All applicable ECS rendering, instancing, LOD and interaction cases remain selected.
@@ -393,3 +393,43 @@ cropping and 3D-gizmo admission guards. It consumes the captured pointer-down
 position once before gesture finalization; ordinary drag frames and final-release
 selection use the same geometry calculation. Run the selection interaction,
 marquee-release, release-frame and detached-marquee suites together after changes.
+
+The supported mixed-renderer fixture exercises the five-primitive ECS scene,
+with grouped and interleaved painter order. Small Chromium/WebKit tests
+verify visible pixels, ordering controls, real native work and teardown. The
+full 1,000/10,000-object matrix runs separately with `pnpm bench:mixed-renderers`;
+see [the measurement contract](../../docs/mixed-renderer-benchmark.md).
+
+The retained upstream-only Core text lifetime reference (unsupported here) uses
+full glyph and underline drawcalls with both the default legacy planner and the
+ordered planner. Repeated document replacement,
+culling and scene-graph reentry must release shape-owned buffers/textures, keep
+pixels and picking stable, and preserve complete raster exports. Native object
+counts must return to the device startup baseline after canvas destruction;
+program/input-layout caches may remain live while the canvas is running. The
+companion unit suite checks multiple owned drawcalls, removal before the queued
+submission, fresh drawcalls on reentry, and shared-batch survivor ownership.
+
+The ECS glyph-atlas regression compares requested-glyph generation with an
+explicit ASCII-preload control at readable zoom. It checks native-resource
+teardown, unchanged camera-only atlas work, new Greek/CJK character edits and
+complete PNG exports in the supported ECS backend. Pixel comparisons account
+for edge antialiasing after atlas repacking. The separate `pnpm bench:glyph-atlas` command
+measures cold atlas work and steady-state frames with the mixed-scene contract.
+
+The paired glyph-sharing suite compares shared immutable snapshots with a private
+atlas control, including AB/BA layout, live peers after deletion, copy-on-write
+edits, already-loaded FontFace additions, bounded three-state edit cycles and
+complete raster exports. Each drawcall owns at most two snapshot leases, all
+released on retirement. Custom adapters or environments without observable font
+state use private snapshots. A separate `pnpm bench:glyph-sharing` command records
+cold resources plus pan and 1% color-edit CPU frames for ECS.
+
+The supported glyph-atlas, glyph-sharing and mixed-renderer entries import ECS
+only and reject a `backend=core` URL explicitly. Their ECS pixel, edit, deletion,
+export, resource and opt-in rendering assertions remain selected in Chromium and
+WebKit. Core unit/SSR commands are not run by this fork CI. The supported ECS Bézier
+arc-length assertions are retained in `ecs/curve-arclength.spec.ts`. Core-only HTML is
+also excluded from Vite dependency discovery; this is a retirement boundary, not
+a passed Core check. Upstream benchmark result documents remain historical
+references and do not certify the current fork or native WebKit.

@@ -11,6 +11,10 @@ declare global {
   interface Window {
     canvasRegression: BrowserHarness;
     lifecycleProbes: {
+      observeBindings(device: {
+        createBindings: (...args: any[]) => { destroy(): void };
+      }): void;
+      bindings(): { created: number; destroyed: number; live: number };
       listeners(): number;
       capturePageListeners(): void;
       pageListeners(): number;

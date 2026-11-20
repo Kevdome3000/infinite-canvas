@@ -35,6 +35,7 @@ export default defineConfig({
       '!dash.html',
       // The reference comparison imports intentionally retired Core source.
       '!core-path-instances.html',
+      '!core-text-lifetime.html',
       '!path-instancing-demo.html',
     ],
     exclude: ['loro-crdt'],

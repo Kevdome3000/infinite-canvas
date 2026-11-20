@@ -99,8 +99,37 @@ export function installProbes() {
     }
     return context;
   } as typeof getContext;
+  // Bindings are JavaScript/device resources, not GL textures. Native texture
+  // counters alone miss stale cache descriptors retaining retired atlas objects.
+  const bindingDevices = new WeakSet<object>();
+  const liveBindings = new Set<object>();
+  let bindingsCreated = 0,
+    bindingsDestroyed = 0;
   Object.assign(window, {
     lifecycleProbes: {
+      observeBindings: (device: {
+        createBindings: (...args: any[]) => { destroy(): void };
+      }) => {
+        if (bindingDevices.has(device)) return;
+        bindingDevices.add(device);
+        const create = device.createBindings.bind(device);
+        device.createBindings = (...args) => {
+          const binding = create(...args);
+          bindingsCreated++;
+          liveBindings.add(binding);
+          const destroy = binding.destroy.bind(binding);
+          binding.destroy = () => {
+            if (liveBindings.delete(binding)) bindingsDestroyed++;
+            return destroy();
+          };
+          return binding;
+        };
+      },
+      bindings: () => ({
+        created: bindingsCreated,
+        destroyed: bindingsDestroyed,
+        live: liveBindings.size,
+      }),
       listeners: () => globalListeners.length,
       // Imported UI singletons (such as Spectrum's OverlayStack) live for the
       // whole page. Snapshot them before App starts, never during a canvas life.

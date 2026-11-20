@@ -140,26 +140,22 @@ export class GlyphManager {
     esdt: boolean,
     fill: string,
     preloadAscii = false,
+    seed?: Readonly<Record<string, StyleGlyph>>,
   ) {
-    let newChars: string[] = [];
-    if (!this.glyphMap[fontStack]) {
-      // Empty editable text still needs an atlas and space metrics. Rendering
-      // only the characters present avoids baking 96 unused glyphs for every
-      // SVG text style during initial import.
-      newChars = preloadAscii ? getDefaultCharacterSet() : [' '];
+    // A fresh snapshot may borrow immutable CPU glyphs from the same raster configuration.
+    const retained = this.glyphMap[fontStack] ?? seed ?? {};
+    const existedChars = new Set(Object.keys(retained));
+    // Space metrics are needed even by empty editable text. ASCII warming is
+    // explicit; ordinary labels only rasterize their requested graphemes.
+    const initialChars = this.glyphMap[fontStack]
+      ? [] : preloadAscii ? getDefaultCharacterSet() : [' '];
+    const newChars = new Set(initialChars.filter((char) => !existedChars.has(char)));
+    for (const char of DOMAdapter.get().splitGraphemes(text)) {
+      if (!existedChars.has(char)) newChars.add(char);
     }
 
-    const existedChars = Object.keys(this.glyphMap[fontStack] || {});
-    Array.from(new Set(DOMAdapter.get().splitGraphemes(text))).forEach(
-      (char) => {
-        if (existedChars.indexOf(char) === -1) {
-          newChars.push(char);
-        }
-      },
-    );
-
-    if (newChars.length) {
-      const glyphMap = Array.from(new Set(newChars))
+    if (newChars.size || (!this.glyphAtlasTexture && seed)) {
+      const glyphMap = Array.from(newChars)
         .map((char) => {
           return this.generateSDF(
             fontStack,
@@ -180,7 +176,7 @@ export class GlyphManager {
       // A failed allocation/upload must leave the previous atlas usable for retry.
       const nextMap = {
         ...this.glyphMap,
-        [fontStack]: { ...this.glyphMap[fontStack], ...glyphMap },
+        [fontStack]: { ...retained, ...glyphMap },
       };
       const nextAtlas = new GlyphAtlas(nextMap);
       const {
