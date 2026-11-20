@@ -36,7 +36,7 @@ let baseZoom = 1;
 let textLimit = 200;
 let editIndices: number[] = [];
 const probe = mixedFrameProbe(element);
-let baseline = [] as ReturnType<typeof window.lifecycleProbes.resources>;
+const baseline = [] as ReturnType<typeof window.lifecycleProbes.resources>;
 {
   class BootstrapMixed extends System {
     access = this.query((q) => q.usingAll.write);
@@ -344,17 +344,15 @@ async function editText(content?: string | string[]) {
         : node,
     );
   }
-  {
-    await api!.edit(
-      (e) => {
-        e.setAppState({ cameraZoom: 1 });
-        if (content !== undefined)
-          e.updateNodes(nodes.filter((n) => n.type === 'text'));
-      },
-      { capture: 'NEVER' },
-    );
-    await settleECSFrames(api!, 2);
-  }
+  await api!.edit(
+    (e) => {
+      e.setAppState({ cameraZoom: 1 });
+      if (content !== undefined)
+        e.updateNodes(nodes.filter((n) => n.type === 'text'));
+    },
+    { capture: 'NEVER' },
+  );
+  await settleECSFrames(api!, 2);
   return state();
 }
 async function raster() {
@@ -383,23 +381,19 @@ async function editOneText(index: number, content: string) {
   const updated = { ...node, content };
   const i = nodes.indexOf(node);
   nodes[i] = updated;
-  {
-    await api!.edit((e) => e.updateNodes([updated]), { capture: 'NEVER' });
-    await settleECSFrames(api!, 2);
-  }
+  await api!.edit((e) => e.updateNodes([updated]), { capture: 'NEVER' });
+  await settleECSFrames(api!, 2);
   return state();
 }
 async function removeTexts(count: number) {
   const remove = new Set<SerializedNode>(
     nodes.filter((n) => n.type === 'text').slice(0, count),
   );
-  {
-    await api!.edit((e) => e.deleteNodesById([...remove].map((n) => n.id)), {
-      capture: 'NEVER',
-    });
-    nodes = nodes.filter((n) => !remove.has(n));
-    await settleECSFrames(api!, 2);
-  }
+  await api!.edit((e) => e.deleteNodesById([...remove].map((n) => n.id)), {
+    capture: 'NEVER',
+  });
+  nodes = nodes.filter((n) => !remove.has(n));
+  await settleECSFrames(api!, 2);
   return state();
 }
 async function cameraAway(away: boolean) {
