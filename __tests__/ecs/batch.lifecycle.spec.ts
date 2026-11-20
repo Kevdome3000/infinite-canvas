@@ -28,6 +28,15 @@ jest.mock('../../packages/ecs/src/drawcalls', () => {
   }
   return { Drawcall, SDF: Drawcall, SmoothPolyline: Drawcall };
 });
+// BatchManager now imports this optional renderer directly. Keep this GPU-free
+// ownership fixture isolated without treating ordinary drawcalls as TextBatch.
+jest.mock('../../packages/ecs/src/drawcalls/TextBatch', () => ({
+  TextBatch: class {
+    constructor() {
+      throw new Error('Optional text batching is disabled in this fixture.');
+    }
+  },
+}));
 jest.mock('../../packages/ecs/src/components', () => ({
   Circle: class {},
   Renderable: class {},
