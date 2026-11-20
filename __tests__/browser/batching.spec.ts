@@ -544,7 +544,26 @@ test('default text batching stays off through ordinary painter edits, real histo
   expect([png.width, png.height]).toEqual([control.width, control.height]);
   expect(png.data).toEqual(control.data);
   expect(result.undoDelete.png).toBe(result.painted.png);
-  expect(result.undoDelete.document).toEqual(result.painted.document);
+  // History deliberately refreshes collaboration revisions and may append a
+  // restored entity. Compare all document content keyed by its stable identity;
+  // painter rank is verified separately rather than inferred from array order.
+  const documentContent = (document: typeof result.painted.document) =>
+    [...document]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((node) =>
+        Object.fromEntries(
+          Object.entries(node).filter(
+            ([key]) => !['version', 'versionNonce', 'updated'].includes(key),
+          ),
+        ),
+      );
+  expect(documentContent(result.undoDelete.document)).toEqual(
+    documentContent(result.painted.document),
+  );
+  expect(result.undoDelete.order).toEqual(result.painted.order);
   expect(result.redoDelete.png).toBe(result.deleted.png);
-  expect(result.redoDelete.document).toEqual(result.deleted.document);
+  expect(documentContent(result.redoDelete.document)).toEqual(
+    documentContent(result.deleted.document),
+  );
+  expect(result.redoDelete.order).toEqual(result.deleted.order);
 });
