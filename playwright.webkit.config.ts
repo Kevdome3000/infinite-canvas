@@ -22,6 +22,7 @@ export default defineConfig({
     'core-text-lifetime.spec.ts',
     'glyph-atlas.spec.ts',
     'glyph-sharing.spec.ts',
+    'text-batching.spec.ts',
     'path-instancing-demo.spec.ts',
     'mixed-renderer.spec.ts',
     'ecs-path-fill.spec.ts',

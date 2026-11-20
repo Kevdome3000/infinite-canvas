@@ -8,6 +8,8 @@ import {
   System,
   system,
   GPUResource,
+  Canvas,
+  GlobalRenderOrder,
   Renderable,
   MeshPipeline,
   Pen,
@@ -99,6 +101,37 @@ const texts = [18, 28].map((fontSize, i) => ({
   fills: [{ type: 'solid', value: 'black' }],
 }));
 const harness = {
+  async inspectHistory() {
+    return {
+      ...(await snapshot()),
+      textBatching: api.getCanvas().read(Canvas).textBatching,
+      document: structuredClone(api.getNodes()),
+      order: [...api.getNodes()]
+        .sort(
+          (a, b) =>
+            api.getEntity(a).read(GlobalRenderOrder).value -
+            api.getEntity(b).read(GlobalRenderOrder).value,
+        )
+        .map((node) => node.id),
+      hits: api
+        .elementsFromPoint({ x: 50, y: 50 })
+        .map((entity) => api.getNodeByEntity(entity)?.id)
+        .filter(Boolean),
+    };
+  },
+  async historyEdit(id: string, patch: Record<string, unknown>) {
+    // Exercise real full-node edits and default IMMEDIATELY history capture.
+    await api.edit((e) => e.updateNodes([{ ...e.getNodeById(id), ...patch }]));
+    await frames();
+  },
+  async historyDelete(id: string) {
+    await api.edit((e) => e.deleteNodesById([id]));
+    await frames();
+  },
+  async history(direction: 'undo' | 'redo') {
+    await api[direction]();
+    await frames();
+  },
   async sample(kind: 'rect' | 'text', batchable: boolean) {
     await api.edit((e) => e.replaceDocument([], 'remote'), {
       capture: 'NEVER',

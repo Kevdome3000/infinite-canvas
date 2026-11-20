@@ -11,14 +11,19 @@ import {
   Screenshot,
   ExportFormat,
   Renderable,
+  GlobalRenderOrder,
   Culled,
   ComputedLOD,
   Pen,
   CheckboardStyle,
   type SerializedNode,
+  type TextSerializedNode,
 } from '@infinite-canvas-tutorial/ecs';
 import { settleECSFrames } from './ecs-frames';
 import { mixedFrameProbe } from './mixed-frame-probe';
+import { framePhaseProbe, type FramePhases } from './frame-phase-probe';
+import { Sort } from '../../../packages/ecs/src/systems/Sort';
+import { MeshPipeline } from '../../../packages/ecs/src/systems/MeshPipeline';
 
 const element = document.querySelector('canvas')!;
 // Core is intentionally retired in this fork. Never silently route its URL to ECS.
@@ -36,7 +41,35 @@ let baseZoom = 1;
 let textLimit = 200;
 let editIndices: number[] = [];
 const probe = mixedFrameProbe(element);
+let phases: ReturnType<typeof framePhaseProbe> | undefined;
 const baseline = [] as ReturnType<typeof window.lifecycleProbes.resources>;
+// Fixture-only order propagation counters. ECS observes
+// the renderer's GlobalRenderOrder change query after Sort has executed.
+let orderSignals = 0,
+  sortInputs = 0;
+let restoreOrderProbe = () => {};
+if (backend === 'ecs') {
+  const sort = Sort.prototype.execute,
+    mesh = MeshPipeline.prototype.execute;
+  Sort.prototype.execute = function () {
+    sortInputs += (
+      this as unknown as {
+        fractionalIndexes: { addedChangedOrRemoved: unknown[] };
+      }
+    ).fractionalIndexes.addedChangedOrRemoved.length;
+    return sort.call(this);
+  };
+  MeshPipeline.prototype.execute = function () {
+    orderSignals += (
+      this as unknown as { batchOrders: { addedOrChanged: unknown[] } }
+    ).batchOrders.addedOrChanged.length;
+    return mesh.call(this);
+  };
+  restoreOrderProbe = () => {
+    Sort.prototype.execute = sort;
+    MeshPipeline.prototype.execute = mesh;
+  };
+}
 {
   class BootstrapMixed extends System {
     access = this.query((q) => q.usingAll.write);
@@ -160,6 +193,8 @@ function state() {
   }
   return {
     visible,
+    orderSignals,
+    sortInputs,
     webglError: probe.webglError(),
     allocatedBufferBytes: probe.allocatedBufferBytes(),
     primitiveCounts: nodes.reduce((counts, node) => {
@@ -272,6 +307,7 @@ function ecsAction(e: API, operation: MixedOperation, index: number) {
 async function measure(operation: MixedOperation, samples = 30, warmup = 15) {
   if (!['pan', 'zoom', 'edit'].includes(operation) || samples < 2 || warmup < 1)
     throw new Error('Invalid benchmark parameters');
+  const phaseSamples: FramePhases[] = [];
   const times: number[] = [],
     submissions: ReturnType<typeof probe.snapshot>[] = [];
   {
@@ -280,9 +316,14 @@ async function measure(operation: MixedOperation, samples = 30, warmup = 15) {
     app!.world.execute = (...args: Parameters<typeof original>) => {
       pending = (async () => {
         probe.reset();
+        phases?.begin();
         const start = performance.now();
-        await original(...args);
-        times.push(performance.now() - start);
+        try {
+          await original(...args);
+          times.push(performance.now() - start);
+        } finally {
+          if (phases) phaseSamples.push(phases.end());
+        }
         submissions.push(probe.snapshot());
       })();
       return pending;
@@ -307,6 +348,7 @@ async function measure(operation: MixedOperation, samples = 30, warmup = 15) {
     samples: measured.length,
     warmup,
     cpuSamplesMs: times.slice(warmup),
+    phaseSamples: phaseSamples.slice(warmup),
     cpuP50: measured[Math.floor(measured.length * 0.5)],
     cpuP95: measured[Math.floor(measured.length * 0.95)],
     nonemptyFrames: nativeFrames.filter((f) => f.drawcalls > 0).length,
@@ -325,8 +367,14 @@ async function measure(operation: MixedOperation, samples = 30, warmup = 15) {
   };
 }
 async function destroy() {
+  phases?.dispose();
+  phases = undefined;
   probe.dispose();
-  await app!.exit();
+  try {
+    await app!.exit();
+  } finally {
+    restoreOrderProbe();
+  }
   return baseline;
 }
 // Shared by glyph-atlas correctness tests; the baseline benchmark does not call these.
@@ -427,10 +475,286 @@ async function restoreDocument(document: SerializedNode[]) {
   await settleECSFrames(api!, 3);
   return state();
 }
+async function paintText(index: number, color: string, opacity = 1) {
+  const node = nodes.filter((n) => n.type === 'text')[index];
+  if (!node) throw new Error('No text at index');
+  const i = nodes.indexOf(node),
+    updated = {
+      ...node,
+      opacity,
+      fills: [{ type: 'solid' as const, value: color }],
+    };
+  nodes[i] = updated;
+  {
+    await api!.edit((e) => e.updateNodes([updated]), { capture: 'NEVER' });
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+async function textPresence(mode: 'hidden' | 'culled' | 'visible') {
+  const textNodes = nodes.filter((n) => n.type === 'text');
+  {
+    await api!.edit(
+      (e) =>
+        e.updateNodes(
+          textNodes.map((n) => ({
+            ...n,
+            visibility: mode === 'hidden' ? 'hidden' : 'visible',
+            x: mode === 'culled' ? 100000 : n.x,
+          })),
+        ),
+      { capture: 'NEVER' },
+    );
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+function textPicking() {
+  return {
+    document: api!
+      .getNodes()
+      .filter((n) => n.type === 'text')
+      .map((n) => (n as TextSerializedNode).content),
+    hits: api!
+      .elementsFromBBox(0, 0, 960, 640)
+      .filter((e) => textNodesIds().has(api!.getNodeByEntity(e)?.id))
+      .map((e) => api!.getNodeByEntity(e).id),
+  };
+}
+function textNodesIds() {
+  return new Set(nodes.filter((n) => n.type === 'text').map((n) => n.id));
+}
+async function textScenario(kind: 'overlap' | 'transform') {
+  let j = 0;
+  nodes = nodes.map((node) =>
+    node.type !== 'text'
+      ? node
+      : {
+          ...node,
+          x: 120 + (j++ % 5) * 3,
+          y: 120 + Math.floor(j / 5) * 4,
+          opacity: 0.6,
+          rotation: kind === 'transform' ? 30 : 0,
+        },
+  );
+  {
+    await api!.edit(
+      (e) => e.updateNodes(nodes.filter((n) => n.type === 'text')),
+      { capture: 'NEVER' },
+    );
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+async function reorderText() {
+  const node = nodes.find((n) => n.type === 'text')!;
+  const i = nodes.indexOf(node);
+  {
+    await api!.edit((e) => e.bringToFront(e.getNodeById(node.id)), {
+      capture: 'NEVER',
+    });
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+function textOrder() {
+  return nodes
+    .filter((n) => n.type === 'text')
+    .map((n) => {
+      const order = api!
+        .getEntity(api!.getNodeById(n.id))
+        .read(GlobalRenderOrder).value;
+      return { id: n.id, order };
+    })
+    .sort((a, b) => a.order - b.order)
+    .map((n) => n.id);
+}
+async function textBatching(enabled: boolean) {
+  {
+    api!.setTextBatchingEnabled(enabled);
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+async function solidDepthScene() {
+  // With ten interleaved nodes, an ellipse immediately precedes the second text.
+  // Removing the first text changes numeric ranks without dirtying that ellipse.
+  nodes = nodes.map((node, i) =>
+    i === 6
+      ? { ...node, x: 120, y: 120 }
+      : i === 7
+      ? {
+          ...node,
+          x: 120,
+          y: 120,
+          content: 'MMMM',
+          fontSize: 24,
+          fills: [{ type: 'solid' as const, value: '#ef4444' }],
+        }
+      : node,
+  );
+  {
+    await api!.edit(
+      (e) => {
+        e.setAppState({ cameraZoom: 1 });
+        e.updateNodes([nodes[6], nodes[7]]);
+      },
+      { capture: 'NEVER' },
+    );
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+// Pixel parity between independent full SDF draws and instance rows.
+async function solidStyles() {
+  let ordinal = 0;
+  nodes = nodes.map((node) => {
+    if (node.type !== 'rect' && node.type !== 'ellipse') return node;
+    const i = ordinal++;
+    return {
+      ...node,
+      opacity: 0.55 + (i % 3) * 0.2,
+      fills: [
+        {
+          type: 'solid' as const,
+          value: ['#ef444480', '#2563eb', '#10b981'][i % 3],
+        },
+      ],
+      strokes: [{ type: 'solid' as const, value: '#7c3aed' }],
+      strokeWidth: 2,
+      strokeAlignment: (['center', 'inner', 'outer'] as const)[i % 3],
+      cornerRadius: 4,
+      sizeAttenuation: i % 2 === 0,
+      strokeAttenuation: i % 2 !== 0,
+      ...(node.type === 'rect'
+        ? {
+            innerShadowColor: i % 7 === 0 ? '#11182780' : 'transparent',
+            innerShadowOffsetX: 1,
+            innerShadowOffsetY: 2,
+            innerShadowBlurRadius: i % 7 === 0 ? 2 : 0,
+          }
+        : {}),
+    };
+  });
+  {
+    await api!.edit(
+      (e) => {
+        e.setAppState({ cameraZoom: 1 });
+        e.updateNodes(
+          nodes.filter((n) => n.type === 'rect' || n.type === 'ellipse'),
+        );
+      },
+      { capture: 'NEVER' },
+    );
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+async function solidBatching(enabled: boolean) {
+  {
+    await api!.edit(
+      (e) => {
+        for (const node of nodes)
+          if (node.type === 'rect' || node.type === 'ellipse')
+            e.getEntity(node).write(Renderable).batchable = enabled;
+      },
+      { capture: 'NEVER' },
+    );
+    await settleECSFrames(api!, 3);
+  }
+  return state();
+}
+// Installed only on explicit diagnostic request, after the renderer import graph
+// has initialized. Normal benchmark runs have no method wrappers or timing scopes.
+async function profile(enabled: boolean) {
+  phases?.dispose();
+  phases = undefined;
+  if (!enabled) return;
+  const collector = framePhaseProbe();
+  const names: string[] = [],
+    skippedAsyncSystems: string[] = [];
+  try {
+    {
+      const systems = await import('../../../packages/ecs/src/systems');
+      const labels = new Map<object, string>([
+        [systems.ApplyEdits, 'edit.apply'],
+        [systems.ComputePoints, 'derive.points'],
+        [systems.ComputeTextMetrics, 'derive.text'],
+        [systems.SyncSimpleTransforms, 'derive.transforms'],
+        [systems.PropagateTransforms, 'derive.transforms'],
+        [systems.ComputeBounds, 'derive.bounds'],
+        [systems.ComputeCamera, 'derive.camera'],
+        [systems.ComputeVisibility, 'visibility.derive'],
+        [systems.ViewportCulling, 'visibility.cull'],
+        [systems.ComputeLOD, 'visibility.lod'],
+        [systems.ComputeZIndex, 'order.reconcile'],
+        [systems.Sort, 'order.rank'],
+        [systems.MeshPipeline, 'render.pipeline'],
+      ]);
+      const seen = new Set<object>();
+      for (const ctor of Object.values(systems)) {
+        if (
+          typeof ctor !== 'function' ||
+          !(ctor.prototype instanceof System) ||
+          seen.has(ctor.prototype)
+        )
+          continue;
+        seen.add(ctor.prototype);
+        const execute = (ctor.prototype as { execute?: () => unknown }).execute;
+        if (typeof execute !== 'function') continue;
+        if (execute.constructor.name === 'AsyncFunction') {
+          skippedAsyncSystems.push(ctor.name);
+          continue;
+        }
+        const label = labels.get(ctor) ?? `system.${ctor.name}`;
+        collector.wrap(ctor.prototype, 'execute', label);
+        names.push(label);
+      }
+      collector.wrap(
+        systems.MeshPipeline.prototype,
+        'renderCamera',
+        'render.camera',
+      );
+      collector.wrap(systems.BatchManager.prototype, 'plan', 'batch.plan');
+      collector.wrap(
+        systems.BatchManager.prototype,
+        'scheduleFlush',
+        'batch.schedule',
+      );
+      collector.wrap(
+        systems.BatchManager.prototype,
+        'flushDrawcalls',
+        'batch.submit',
+      );
+      names.push(
+        'render.camera',
+        'batch.plan',
+        'batch.schedule',
+        'batch.submit',
+      );
+    }
+    phases = collector;
+    return { phases: names, skippedAsyncSystems };
+  } catch (error) {
+    collector.dispose();
+    throw error;
+  }
+}
 const harness = {
   cameraAway,
   documentSnapshot,
   restoreDocument,
+  solidDepthScene,
+  solidStyles,
+  solidBatching,
+  profile,
+  reorderText,
+  textOrder,
+  paintText,
+  textPresence,
+  textPicking,
+  textScenario,
+  textBatching,
   configure,
   measure,
   state,

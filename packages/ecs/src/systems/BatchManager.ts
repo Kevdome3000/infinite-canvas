@@ -1,3 +1,4 @@
+import { TextBatch } from '../drawcalls/TextBatch';
 import {
   Buffer,
   Device,
@@ -137,6 +138,7 @@ export class BatchManager {
   #ctorIds = new Map<typeof Drawcall, number>();
   #dirty = false;
   #pathInstancing = false;
+  #textBatching = false;
   #changed = new Set<Entity>();
   #ordered = false;
   #hideUIs = false;
@@ -150,6 +152,14 @@ export class BatchManager {
     private readonly intent: 'screen' | 'export' = 'screen',
   ) {}
 
+  setTextBatchingEnabled(enabled: boolean) {
+    enabled = enabled && this.intent === 'screen';
+    if (enabled !== this.#textBatching) {
+      this.#textBatching = enabled;
+      this.#dirty = true;
+    }
+  }
+
   setPathInstancingEnabled(enabled: boolean) {
     enabled = enabled && this.intent === 'screen';
     if (enabled !== this.#pathInstancing) {
@@ -158,10 +168,15 @@ export class BatchManager {
     }
   }
 
-  private collectDrawcallCtors(shape: Entity) {
-    if (this.#pathInstancing && this.batchKey(shape, [PathInstances]) !== null)
-      return [PathInstances];
-    return getDrawcallCtors(shape, this.intent).filter((Ctor) => {
+  private resolveDrawcalls(shape: Entity): {
+    ctors: (typeof Drawcall)[];
+    key: string | null;
+  } {
+    if (this.#pathInstancing && shape.has(Path)) {
+      const key = this.batchKey(shape, [PathInstances]);
+      if (key !== null) return { ctors: [PathInstances], key };
+    }
+    const ctors = getDrawcallCtors(shape, this.intent).filter((Ctor) => {
       // Not every renderer needs a geometry-specific channel check.
       return (
         !(Ctor as typeof Drawcall & { check?: (s: Entity) => boolean }).check ||
@@ -170,6 +185,11 @@ export class BatchManager {
         )
       );
     });
+    if (this.#textBatching && ctors.length === 1 && ctors[0] === SDFText) {
+      const key = this.batchKey(shape, [TextBatch]);
+      if (key !== null) return { ctors: [TextBatch], key };
+    }
+    return { ctors, key: this.batchKey(shape, ctors) };
   }
 
   private createDrawcalls(
@@ -277,9 +297,16 @@ export class BatchManager {
       shapes: Entity[];
       instances: number;
     }[] = [];
+    const usedGroups = new Set<Drawcall[]>();
+    const textPages = new Map<Entity, Drawcall[]>();
+    for (const groups of this.#instancesCache.values())
+      for (const group of groups)
+        if (group[0] instanceof TextBatch)
+          textPages.set(group[0].shapes[0], group);
     for (const [shape, explicit] of entries) {
-      const ctors = explicit ? [] : this.collectDrawcallCtors(shape);
-      const key = explicit ? null : this.batchKey(shape, ctors);
+      const { ctors, key } = explicit
+        ? { ctors: [], key: null }
+        : this.resolveDrawcalls(shape);
       if (key !== null) {
         const cached = this.#nonBatchableDrawcallsCache.get(shape);
         if (cached) {
@@ -303,11 +330,19 @@ export class BatchManager {
       }
       let calls: Drawcall[];
       if (key !== null) {
-        const index = cursors.get(key) ?? 0;
+        const pool = this.#instancesCache.get(key);
+        let index = cursors.get(key) ?? 0;
+        while (pool && index < pool.length && usedGroups.has(pool[index]))
+          index++;
         cursors.set(key, index + 1);
-        calls =
-          this.#instancesCache.get(key)?.[index] ??
-          this.createDrawcalls(shape, ctors, true);
+        const exact = pool?.[index];
+        const candidate =
+          ctors[0] === TextBatch ? textPages.get(shape) : undefined;
+        const recycled =
+          candidate && !usedGroups.has(candidate) ? candidate : undefined;
+        calls = exact ?? recycled ?? this.createDrawcalls(shape, ctors, true);
+        if (!exact && recycled) calls.forEach((d) => (d.materialDirty = true));
+        usedGroups.add(calls);
         if (!nextPools.has(key)) nextPools.set(key, []);
         nextPools.get(key)!.push(calls);
       } else {
@@ -321,7 +356,8 @@ export class BatchManager {
         if (retained.has(group)) continue;
         // One empty page per supported key is enough for culling/reentry reuse.
         if (
-          key && !nextPools.has(key) &&
+          key &&
+          !nextPools.has(key) &&
           (group[0].constructor as typeof Drawcall).retainEmptyPage
         ) {
           group.forEach((d) => {

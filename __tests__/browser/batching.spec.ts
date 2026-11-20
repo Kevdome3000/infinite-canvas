@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { PNG } from 'pngjs';
 import { installProbes } from './fixtures/probes';
 import type { BatchingHarness } from './fixtures/batching';
 
@@ -208,7 +209,7 @@ test('same-constructor material changes migrate between full and solid pages wit
   expect(result.restored.groups).toHaveLength(1);
 });
 
-test('camera-only frames upload no instance data; one material edit updates one row without allocations', async ({
+test('camera and unchanged edits skip instance uploads; paint and transform rows update independently', async ({
   page,
 }) => {
   const result = await page.evaluate(async () => {
@@ -228,12 +229,26 @@ test('camera-only frames upload no instance data; one material edit updates one 
       bytes: window.batchUploads.bytes,
       allocations: window.batchUploads.allocations,
     };
-    return { camera, edit };
+    window.batchUploads.reset();
+    await h.edit('r1', { opacity: 0.3 });
+    const unchanged = {
+      calls: window.batchUploads.calls,
+      bytes: window.batchUploads.bytes,
+      allocations: window.batchUploads.allocations,
+    };
+    window.batchUploads.reset();
+    await h.edit('r1', { x: 35 });
+    const transform = {
+      calls: window.batchUploads.calls,
+      bytes: window.batchUploads.bytes,
+      allocations: window.batchUploads.allocations,
+    };
+    return { camera, edit, unchanged, transform };
   });
   expect(result.camera).toEqual({ calls: 0, bytes: 0, allocations: 0 });
-  expect(result.edit.allocations).toBe(0);
-  expect(result.edit.calls).toBe(2);
-  expect(result.edit.bytes).toBe(152);
+  expect(result.edit).toEqual({ calls: 1, bytes: 128, allocations: 0 });
+  expect(result.unchanged).toEqual({ calls: 0, bytes: 0, allocations: 0 });
+  expect(result.transform).toEqual({ calls: 1, bytes: 24, allocations: 0 });
 });
 
 test('flag changes, visibility and culling reentry, and same-frame deletion retain no stale instances', async ({
@@ -379,4 +394,157 @@ test('LOD transitions remain painter-order barriers between solid batches and ex
   ).toEqual(['SDF', 'SDFText', 'SDF']);
   expect(result.proxyFullExport).toBe(result.fullExport);
   expect(result.proxyPartialExport).toBe(result.partialExport);
+});
+
+test('default text batching stays off through ordinary painter edits, real history, picking and PNG export', async ({
+  page,
+}) => {
+  const result = await page.evaluate(async () => {
+    const h = window.batching;
+    await h.scene(
+      [
+        {
+          id: 'earlier',
+          type: 'text',
+          x: 30,
+          y: 30,
+          width: 50,
+          height: 30,
+          zIndex: 0,
+          content: 'Early',
+          fontFamily: 'sans-serif',
+          fontSize: 16,
+          fills: [{ type: 'solid', value: '#111827' }],
+        },
+        {
+          id: 'back',
+          type: 'rect',
+          x: 20,
+          y: 20,
+          width: 100,
+          height: 100,
+          zIndex: 1,
+          fills: [{ type: 'solid', value: '#ef4444' }],
+        },
+        {
+          id: 'front',
+          type: 'rect',
+          x: 40,
+          y: 40,
+          width: 100,
+          height: 100,
+          zIndex: 2,
+          fills: [{ type: 'solid', value: '#2563eb' }],
+        },
+      ],
+      true,
+    );
+    const initial = await h.inspectHistory();
+    await h.historyEdit('front', {
+      fills: [{ type: 'solid', value: '#10b981' }],
+    });
+    const painted = await h.inspectHistory();
+    window.batchUploads.reset();
+    await h.historyEdit('front', {
+      fills: [{ type: 'solid', value: '#10b981' }],
+    });
+    const unchanged = await h.inspectHistory();
+    const noOpUploads = {
+      calls: window.batchUploads.calls,
+      bytes: window.batchUploads.bytes,
+    };
+    await h.history('undo');
+    const undoPaint = await h.inspectHistory();
+    await h.history('redo');
+    const redoPaint = await h.inspectHistory();
+    await h.historyEdit('front', { x: 140 });
+    const moved = await h.inspectHistory();
+    await h.history('undo');
+    const undoMove = await h.inspectHistory();
+    await h.history('redo');
+    const redoMove = await h.inspectHistory();
+    await h.history('undo');
+    await h.historyDelete('earlier');
+    const deleted = await h.inspectHistory();
+    const exported = await h.export(false);
+    await h.history('undo');
+    const undoDelete = await h.inspectHistory();
+    await h.history('redo');
+    const redoDelete = await h.inspectHistory();
+    await h.scene(redoDelete.document, false);
+    const fullExportControl = await h.export(false);
+    return {
+      initial,
+      painted,
+      unchanged,
+      noOpUploads,
+      undoPaint,
+      redoPaint,
+      moved,
+      undoMove,
+      redoMove,
+      deleted,
+      exported,
+      fullExportControl,
+      undoDelete,
+      redoDelete,
+    };
+  });
+  const snapshots = [
+    result.initial,
+    result.painted,
+    result.unchanged,
+    result.undoPaint,
+    result.redoPaint,
+    result.moved,
+    result.undoMove,
+    result.redoMove,
+    result.deleted,
+    result.undoDelete,
+    result.redoDelete,
+  ];
+  for (const snapshot of snapshots) {
+    expect(snapshot.textBatching).toBe(false);
+    expect(snapshot.groups.some((group) => group.ctor === 'TextBatch')).toBe(
+      false,
+    );
+    expect(snapshot.png).toMatch(/^data:image\/png;base64,/);
+  }
+  expect(result.initial.pixel).toEqual([37, 99, 235, 255]);
+  expect(result.painted.pixel).toEqual([16, 185, 129, 255]);
+  expect(result.painted.hits[0]).toBe('front');
+  expect(result.painted.png).not.toBe(result.initial.png);
+  expect(result.unchanged.png).toBe(result.painted.png);
+  expect(result.noOpUploads).toEqual({ calls: 0, bytes: 0 });
+  expect(result.undoPaint.png).toBe(result.initial.png);
+  expect(result.redoPaint.png).toBe(result.painted.png);
+  expect(result.moved.pixel).toEqual([239, 68, 68, 255]);
+  expect(result.moved.hits).toEqual(['back']);
+  expect(result.undoMove.png).toBe(result.painted.png);
+  expect(result.redoMove.png).toBe(result.moved.png);
+  expect(result.deleted.document.map((node) => node.id).sort()).toEqual([
+    'back',
+    'front',
+  ]);
+  expect(result.deleted.order).toEqual(['back', 'front']);
+  expect(result.deleted.pixel).toEqual(result.painted.pixel);
+  expect(result.deleted.hits[0]).toBe('front');
+  expect(result.deleted.groups.flatMap((group) => group.nodes)).not.toContain(
+    'earlier',
+  );
+  expect(result.exported).toMatch(/^data:image\/png;base64,/);
+  const png = PNG.sync.read(
+    Buffer.from(result.exported.split(',')[1], 'base64'),
+  );
+  const control = PNG.sync.read(
+    Buffer.from(result.fullExportControl.split(',')[1], 'base64'),
+  );
+  expect(png.width).toBeGreaterThan(0);
+  expect(png.height).toBeGreaterThan(0);
+  expect([png.width, png.height]).toEqual([control.width, control.height]);
+  expect(png.data).toEqual(control.data);
+  expect(result.undoDelete.png).toBe(result.painted.png);
+  expect(result.undoDelete.document).toEqual(result.painted.document);
+  expect(result.redoDelete.png).toBe(result.deleted.png);
+  expect(result.redoDelete.document).toEqual(result.deleted.document);
 });

@@ -1,3 +1,5 @@
+import * as layoutSnapshots from '../../packages/ecs/src/utils/text-layout-snapshot';
+import { textLayoutSnapshotContract } from '../contracts/text-layout-snapshot';
 import {
   ComputedLOD,
   GlobalTransform,
@@ -30,6 +32,9 @@ import {
   type API,
   type Entity,
 } from '../../packages/ecs/src';
+import { TextBatch } from '../../packages/ecs/src/drawcalls/TextBatch';
+import * as textBatching from '../../packages/ecs/src/utils/text-batching';
+import { textBatchingContract } from '../contracts/text-batching';
 import { BatchManager } from '../../packages/ecs/src/systems/BatchManager';
 import {
   Drawcall,
@@ -72,6 +77,8 @@ function shape(
   });
   const entity = {
     has: (component: unknown) => data.has(component),
+    hasAllOf: (...components: unknown[]) =>
+      components.every((c) => data.has(c)),
     hasSomeOf: (...components: unknown[]) =>
       components.some((component) => data.has(component)),
     read: (component: unknown) => {
@@ -1004,4 +1011,204 @@ it('splits Path instance capacity and retires every unused geometry-specific pag
     queued(batch);
     expect(d.destroyed).toBe(true);
   }
+});
+
+textBatchingContract(textBatching);
+function ordinaryLabel(content = 'AB') {
+  return shape(
+    Text,
+    true,
+    [
+      Text,
+      {
+        content,
+        fontFamily: 'sans-serif',
+        fontWeight: 400,
+        fontStyle: 'normal',
+        fontSize: 12,
+        fontVariant: 'normal',
+        esdt: true,
+      },
+    ],
+    [GlobalTransform, { matrix: Mat3.copy(Mat3.IDENTITY) }],
+    [
+      ComputedTextMetrics,
+      {
+        width: 20,
+        height: 14,
+        lineHeight: 14,
+        lines: ['AB'],
+        lineMetrics: [{ width: 20 }],
+        fontMetrics: { fontSize: 12, fontBoundingBoxAscent: 10 },
+      },
+    ],
+    [FillLayers, { layers: [{ type: 'solid', value: 'red' }] }],
+  );
+}
+it('opts ordinary text in on screen, splits glyph capacity and retires migrated pages', () => {
+  const batch = manager(),
+    a = ordinaryLabel('A'.repeat(2048)),
+    b = ordinaryLabel('B'.repeat(2048)),
+    c = ordinaryLabel('C');
+  [a, b, c].forEach((n) => batch.add(n.entity));
+  expect(queued(batch).map((d) => d.constructor)).toEqual([
+    SDFText,
+    SDFText,
+    SDFText,
+  ]);
+  batch.setTextBatchingEnabled(true);
+  const pages = queued(batch);
+  expect(pages.map((d) => d.shapes)).toEqual([
+    [a.entity, b.entity],
+    [c.entity],
+  ]);
+  expect(pages.every((d) => d instanceof TextBatch && !d.isInstanced)).toBe(
+    true,
+  );
+  b.data.get(Text).content = '中文';
+  batch.add(b.entity);
+  expect(queued(batch).map((d) => d.constructor)).toEqual([
+    TextBatch,
+    SDFText,
+    TextBatch,
+  ]);
+  batch.setTextBatchingEnabled(false);
+  expect(queued(batch).every((d) => d.constructor === SDFText)).toBe(true);
+  expect(pages.every((d) => d.destroyed)).toBe(true);
+  const exp = manager('export');
+  exp.setTextBatchingEnabled(true);
+  exp.add(a.entity);
+  expect(queued(exp)[0].constructor).toBe(SDFText);
+  batch.setTextBatchingEnabled(true);
+  batch.remove(a.entity);
+  batch.remove(b.entity);
+  batch.remove(c.entity);
+  expect(queued(batch)).toEqual([]);
+});
+it('keeps ordinary text barriers for paint, opacity, UI, ancestors and LOD', () => {
+  const batch = manager();
+  batch.setTextBatchingEnabled(true);
+  const a = ordinaryLabel(),
+    b = ordinaryLabel();
+  b.data.set(Opacity, { opacity: 0.5 });
+  [a, b].forEach((n) => batch.add(n.entity));
+  expect(queued(batch).map((d) => d.shapes)).toEqual([[a.entity], [b.entity]]);
+  b.data.set(UI, {});
+  batch.add(b.entity);
+  expect(queued(batch)[1].constructor).toBe(SDFText);
+  b.data.delete(UI);
+  b.data.set(Children, {
+    parent: shape(Rect, false, [Opacity, { opacity: 0.4 }]).entity,
+  });
+  batch.add(b.entity);
+  expect(queued(batch)[1].constructor).toBe(SDFText);
+  b.data.delete(Children);
+  b.data.set(ComputedLOD, { level: 'text-proxy' });
+  batch.add(b.entity);
+  expect(queued(batch)[1].constructor).toBe(TextProxy);
+});
+
+it('recycles an ordinary text page when only its paint compatibility key changes', () => {
+  const batch = manager();
+  batch.setTextBatchingEnabled(true);
+  const a = ordinaryLabel(),
+    b = ordinaryLabel();
+  [a, b].forEach((n) => batch.add(n.entity));
+  const first = queued(batch)[0];
+  for (const color of ['green', 'cyan', 'orange']) {
+    for (const n of [a, b]) {
+      n.data.set(FillLayers, { layers: [{ type: 'solid', value: color }] });
+      batch.add(n.entity);
+    }
+    expect(queued(batch)).toEqual([first]);
+    expect(first.destroyed).toBe(false);
+  }
+  batch.remove(a.entity);
+  batch.remove(b.entity);
+  expect(queued(batch)).toEqual([]);
+  expect(first.destroyed).toBe(true);
+});
+
+it('does not consume a recycled text page again under its former material key', () => {
+  const batch = manager();
+  batch.setTextBatchingEnabled(true);
+  const a = ordinaryLabel(),
+    b = ordinaryLabel();
+  b.data.set(FillLayers, { layers: [{ type: 'solid', value: 'blue' }] });
+  [a, b].forEach((n) => batch.add(n.entity));
+  const first = queued(batch);
+  a.data.set(FillLayers, { layers: [{ type: 'solid', value: 'orange' }] });
+  b.data.set(FillLayers, { layers: [{ type: 'solid', value: 'red' }] });
+  [a, b].forEach((n) => batch.add(n.entity));
+  const next = queued(batch);
+  expect(next).toEqual(first);
+  expect(next.map((d) => d.shapes)).toEqual([[a.entity], [b.entity]]);
+  expect(new Set(next).size).toBe(2);
+});
+it('skips unchanged text layout markers and retries a failed glyph geometry build', () => {
+  const node = ordinaryLabel(),
+    draw = new TextBatch(null, null, null, null, true, 0, null);
+  draw.shapes = [node.entity];
+  jest.spyOn(SDFText.prototype, 'createGeometry').mockImplementation(() => {});
+  draw.createGeometry();
+  draw.geometryDirty = false;
+  draw.dirtyInstances.add(node.entity);
+  (draw as any).prepareGeometry();
+  expect(draw.geometryDirty).toBe(false);
+  node.data.get(Text).content = 'Changed';
+  draw.dirtyInstances.add(node.entity);
+  (draw as any).prepareGeometry();
+  expect(draw.geometryDirty).toBe(true);
+  jest.spyOn(SDFText.prototype, 'createGeometry').mockImplementation(() => {
+    throw new Error('GPU failure');
+  });
+  expect(() => draw.createGeometry()).toThrow('GPU failure');
+  (draw as any).prepareGeometry();
+  expect(draw.geometryDirty).toBe(true);
+  draw.destroy();
+});
+
+textLayoutSnapshotContract(layoutSnapshots);
+it('resolves eligible text and Path compatibility once per item in a fresh plan', () => {
+  const batch = manager();
+  batch.setTextBatchingEnabled(true);
+  batch.setPathInstancingEnabled(true);
+  const text = ordinaryLabel(),
+    path = solidPath(),
+    rect = shape();
+  const tk = jest.spyOn(TextBatch, 'batchKey'),
+    pk = jest.spyOn(PathInstances, 'batchKey');
+  [text, path, rect].forEach((n) => batch.add(n.entity));
+  expect(queued(batch).map((d) => d.constructor)).toEqual([
+    TextBatch,
+    PathInstances,
+    SDF,
+  ]);
+  expect(tk.mock.calls.map((c) => c[0])).toEqual([text.entity]);
+  expect(pk.mock.calls.map((c) => c[0])).toEqual([path.entity]);
+  text.data.set(FillLayers, { layers: [{ type: 'solid', value: 'blue' }] });
+  batch.add(text.entity);
+  queued(batch);
+  expect(tk).toHaveBeenCalledTimes(2);
+  expect(pk).toHaveBeenCalledTimes(2);
+  text.data.set(Children, {
+    parent: shape(Rect, false, [Filter, { value: 'blur(2px)' }]).entity,
+  });
+  batch.add(text.entity);
+  expect(queued(batch)[0].constructor).toBe(SDFText);
+});
+it('invalidates copied ECS metrics without relying on object reference changes', () => {
+  const text = ordinaryLabel(),
+    draw = new TextBatch(null, null, null, null, true, 0, null);
+  draw.shapes = [text.entity];
+  jest.spyOn(SDFText.prototype, 'createGeometry').mockImplementation(() => {});
+  draw.createGeometry();
+  draw.geometryDirty = true;
+  (draw as any).prepareGeometry();
+  expect(draw.geometryDirty).toBe(false);
+  text.data.get(ComputedTextMetrics).fontMetrics.fontBoundingBoxAscent = 11;
+  draw.geometryDirty = true;
+  (draw as any).prepareGeometry();
+  expect(draw.geometryDirty).toBe(true);
+  draw.destroy();
 });
