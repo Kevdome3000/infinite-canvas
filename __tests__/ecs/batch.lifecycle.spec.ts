@@ -83,9 +83,9 @@ describe('BatchManager resource ownership', () => {
     batch.destroy();
     batch.destroy();
     expect(mockDrawcalls).toHaveLength(2);
-    mockDrawcalls.forEach((drawcall) =>
-      expect(drawcall.destroy).toHaveBeenCalledTimes(1),
-    );
+    mockDrawcalls.forEach((drawcall) => {
+      expect(drawcall.destroy).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('keeps unverified multipass renderers private and releases them exactly once', () => {
@@ -94,9 +94,9 @@ describe('BatchManager resource ownership', () => {
     batch.add(shape(true));
     batch.destroy();
     expect(mockDrawcalls).toHaveLength(4);
-    mockDrawcalls.forEach((drawcall) =>
-      expect(drawcall.destroy).toHaveBeenCalledTimes(1),
-    );
+    mockDrawcalls.forEach((drawcall) => {
+      expect(drawcall.destroy).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('reuses cached drawcalls without allocating replacements', () => {
@@ -107,9 +107,9 @@ describe('BatchManager resource ownership', () => {
     expect(mockDrawcalls).toHaveLength(2);
     expect(mockDrawcalls[0].destroy).not.toHaveBeenCalled();
     batch.destroy();
-    mockDrawcalls.forEach((drawcall) =>
-      expect(drawcall.destroy).toHaveBeenCalledTimes(1),
-    );
+    mockDrawcalls.forEach((drawcall) => {
+      expect(drawcall.destroy).toHaveBeenCalledTimes(1);
+    });
   });
   it('composites all drawcalls of one blended node together', () => {
     const batch = manager();
@@ -132,12 +132,16 @@ describe('BatchManager resource ownership', () => {
     node.blendMode = 'multiply';
     batch.add(node);
     expect(mockDrawcalls).toHaveLength(2);
-    mockDrawcalls.forEach((d) => expect(d.destroy).not.toHaveBeenCalled());
+    mockDrawcalls.forEach((d) => {
+      expect(d.destroy).not.toHaveBeenCalled();
+    });
     expect(batch.buildFlushSegments().map((s) => s.type)).toEqual([
       'layerBlend',
     ]);
     batch.remove(node);
     batch.destroy();
-    mockDrawcalls.forEach((d) => expect(d.destroy).toHaveBeenCalledTimes(1));
+    mockDrawcalls.forEach((d) => {
+      expect(d.destroy).toHaveBeenCalledTimes(1);
+    });
   });
 });
