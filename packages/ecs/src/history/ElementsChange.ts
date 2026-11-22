@@ -1304,20 +1304,24 @@ export const mutateElement = <TElement extends Mutable<SerializedNode>>(
   const t = (element as SerializedNode).type;
   const isIconFontWireNode = t === 'iconfont' || (t as string) === 'icon_font';
 
+  let parentChanged = false;
   if ('parentId' in updates) {
-    if (parentId) {
-      const parentNode = api.getNodeById(parentId);
-      if (parentNode) {
-        const newParentEntity = api.getEntity(parentNode);
+    const previousParent = entity.has(Children)
+      ? entity.read(Children).parent
+      : undefined;
+    const parentNode = parentId ? api.getNodeById(parentId) : undefined;
+    const nextParent = parentId
+      ? parentNode && api.getEntity(parentNode)
+      : api.getCamera();
+    if (nextParent) {
+      if (parentNode) safeAddComponent(nextParent, Parent);
+      // Children writes also invalidate flattened order. A full-node paint
+      // replay must not signal reparenting when its entity identity is unchanged.
+      if (!previousParent?.isSame(nextParent)) {
         safeAddComponent(entity, Children);
-        // const oldParentEntity = entity.read(Children).parent;
-        safeAddComponent(newParentEntity, Parent);
-        entity.write(Children).parent = newParentEntity;
+        entity.write(Children).parent = nextParent;
+        parentChanged = true;
       }
-    } else {
-      // Remove the entity from the parent's children
-      safeAddComponent(entity, Children);
-      entity.write(Children).parent = api.getCamera();
     }
   }
 
@@ -1332,7 +1336,18 @@ export const mutateElement = <TElement extends Mutable<SerializedNode>>(
     }
   }
   if ('zIndex' in updates) {
-    entity.write(ZIndex).value = zIndex ?? 0;
+    const value = zIndex ?? 0;
+    // ZIndex stores Float32 values. Full-node paint/history updates should not
+    // invalidate ordering when the stored value and parent are unchanged.
+    // Reparenting and explicit fractional keys still reconcile as before.
+    // ComputeZIndex owns missing-key recovery; API callers need no key access.
+    if (
+      parentChanged ||
+      'fractionalIndex' in updates ||
+      entity.read(ZIndex).value !== Math.fround(value)
+    ) {
+      entity.write(ZIndex).value = value;
+    }
   }
   if ('visibility' in updates) {
     entity.write(Visibility).value = visibility;
