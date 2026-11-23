@@ -1,6 +1,5 @@
 import { expect, type Page } from '@playwright/test';
 import { test } from '../isolated-webkit-test';
-import { PNG } from 'pngjs';
 import { installProbes } from './fixtures/probes';
 import type {} from './fixtures/image-sharing';
 
@@ -10,9 +9,7 @@ test.use({
 });
 async function pixels(page: Page) {
   const image = await page.evaluate(() => window.imageSharing.screen());
-  return typeof image === 'string'
-    ? PNG.sync.read(Buffer.from(image.split(',')[1], 'base64')).data
-    : Buffer.from(image.rgba, 'base64');
+  return Buffer.from(image.rgba, 'base64');
 }
 function equivalent(actual: Buffer, reference: Buffer) {
   expect(actual.length).toBe(reference.length);
