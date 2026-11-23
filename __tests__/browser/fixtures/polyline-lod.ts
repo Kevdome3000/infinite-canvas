@@ -14,6 +14,7 @@ import {
   Renderable,
   Polyline,
   GeometryDirty,
+  GlobalTransform,
   Editable,
   Path,
   Children,
@@ -28,8 +29,18 @@ import {
 } from '@infinite-canvas-tutorial/ecs';
 import { SmoothPolyline } from '../../../packages/ecs/src/drawcalls/SmoothPolyline';
 import { settleECSFrames } from './ecs-frames';
+import { PathDrawcall } from '../../../packages/ecs/src/drawcalls/PathDrawcall';
+import { strokeReuseProbe } from './stroke-reuse-probe';
+
+const strokeCPU = strokeReuseProbe(
+  PathDrawcall.prototype,
+  SmoothPolyline.prototype,
+);
 // Benchmark-only native submission counters, including empty planned drawcalls and final passes.
 const nativeWork = {
+  bufferCreates: 0,
+  bufferDeletes: 0,
+  bufferAllocations: 0,
   drawcalls: 0,
   indices: 0,
   arrayVertices: 0,
@@ -44,6 +55,7 @@ const nativeWork = {
 const boundBuffers = new WeakMap<object, Map<number, object | null>>();
 const uniformBuffers = new WeakSet<object>();
 const resetNativeWork = () => {
+  strokeCPU.reset();
   for (const key of Object.keys(nativeWork) as (keyof typeof nativeWork)[])
     nativeWork[key] = 0;
 };
@@ -52,6 +64,16 @@ for (const prototype of [
   window.WebGL2RenderingContext?.prototype,
 ]) {
   if (!prototype) continue;
+  const create = prototype.createBuffer;
+  prototype.createBuffer = function () {
+    nativeWork.bufferCreates++;
+    return create.call(this);
+  };
+  const remove = prototype.deleteBuffer;
+  prototype.deleteBuffer = function (buffer) {
+    nativeWork.bufferDeletes++;
+    return remove.call(this, buffer);
+  };
   const bind = prototype.bindBuffer;
   prototype.bindBuffer = function (target, buffer) {
     if (target === this.ARRAY_BUFFER) nativeWork.arrayBufferBinds++;
@@ -68,6 +90,7 @@ for (const prototype of [
   };
   const allocate = prototype.bufferData;
   (prototype as any).bufferData = function (...args: any[]) {
+    nativeWork.bufferAllocations++;
     const buffer = boundBuffers.get(this)?.get(args[0]);
     if (buffer && args[0] === this.UNIFORM_BUFFER) uniformBuffers.add(buffer);
     return (allocate as any).apply(this, args);
@@ -182,6 +205,30 @@ const harness = {
         .map((n) => api.getNodeByEntity(n.entity)?.id)
         .filter(Boolean),
     ),
+  pathPoint(id = 'line') {
+    const node = api.getNodeById(id),
+      entity = api.getEntity(node);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden';
+    const path = document.createElementNS(
+      svg.namespaceURI,
+      'path',
+    ) as SVGPathElement;
+    path.setAttribute('d', entity.read(Path).d);
+    svg.append(path);
+    document.body.append(svg);
+    const local = path.getPointAtLength(path.getTotalLength() / 2);
+    svg.remove();
+    const { matrix: m } = entity.read(GlobalTransform);
+    const world = {
+      x: m.m00 * local.x + m.m10 * local.y + m.m20,
+      y: m.m01 * local.x + m.m11 * local.y + m.m21,
+    };
+    return {
+      viewport: api.canvas2Viewport(world),
+      hits: api.elementsFromPoint(world).map((e) => api.getNodeByEntity(e)?.id),
+    };
+  },
   interaction: () => ({
     selected: api.getEntity(api.getNodeById('line')).has(Selected),
     highlighted: api.getEntity(api.getNodeById('line')).has(Highlighted),
@@ -394,6 +441,8 @@ const harness = {
       builds,
       visible: new Set(d.flatMap((d) => d.shapes)).size,
       drawcalls: d.length,
+      strokePages: d.filter((draw) => draw.constructor.name === 'StrokeBatch')
+        .length,
       segments: d
         .filter((d) => d instanceof SmoothPolyline)
         .map((d) => (d as SmoothPolyline).instanceCount),
@@ -406,6 +455,7 @@ const harness = {
         0,
       ),
       native: { ...nativeWork },
+      strokeCPU: strokeCPU.snapshot(),
       document: api.getNodes(),
       resources: window.lifecycleProbes?.resources(),
     };
@@ -448,6 +498,30 @@ const harness = {
     await harness.enable(enabled);
     await harness.zoom(0.2);
     await harness.seed(count, true);
+    return measureCameraFrames(count, enabled, samples);
+  },
+  async benchmarkStrokes(count: number, enabled: boolean, samples = 30) {
+    await harness.zoom(0.13);
+    await harness.document(
+      Array.from({ length: count }, (_, i) => ({
+        id: i === 0 ? 'line' : `n${i}`,
+        type: 'path' as const,
+        x: 20 + (i % 20) * 40,
+        y: 20 + Math.floor(i / 20) * 35,
+        width: 30,
+        height: 30,
+        batchable: true,
+        zIndex: i * 2,
+        d: `M0 15 C${5 + (i % 4)} -10 22 40 30 15`,
+        fills: [],
+        strokes: [{ type: 'solid' as const, value: '#2563eb' }],
+        strokeWidth: 3,
+        strokeLinecap: 'round' as const,
+        strokeLinejoin: 'round' as const,
+        opacity: 0.65,
+      })),
+    );
+    await harness.pathInstancing(enabled);
     return measureCameraFrames(count, enabled, samples);
   },
   async benchmarkPaths(

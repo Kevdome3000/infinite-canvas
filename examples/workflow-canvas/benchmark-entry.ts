@@ -1,5 +1,10 @@
 /** Diagnostic entry only; the shipped index.html continues to import main.ts. */
 import * as ECS from '@infinite-canvas-tutorial/ecs';
+import { Store } from '../../packages/ecs/src/history/Store';
+import { Snapshot } from '../../packages/ecs/src/history/Snapshot';
+import { SmoothPolyline } from '../../packages/ecs/src/drawcalls/SmoothPolyline';
+import { PathDrawcall } from '../../packages/ecs/src/drawcalls/PathDrawcall';
+import { StrokeBatch } from '../../packages/ecs/src/drawcalls/StrokeBatch';
 import { Drawcall } from '../../packages/ecs/src/drawcalls/Drawcall';
 import {
   framePhaseProbe,
@@ -35,6 +40,14 @@ ECS.API.prototype.createCanvas = function (
   ...args: Parameters<typeof originalCanvas>
 ) {
   runtime.api = this;
+  const control = new URLSearchParams(location.search).get('strokeBatching');
+  if (control !== null)
+    args[0] = { ...args[0], pathInstancing: control !== '0' };
+  const imageControl = new URLSearchParams(location.search).get(
+    'imageBatching',
+  );
+  if (imageControl !== null)
+    args[0] = { ...args[0], imageBatching: imageControl !== '0' };
   return originalCanvas.apply(this, args);
 };
 const originalRun = ECS.App.prototype.run;
@@ -85,6 +98,11 @@ function profile(enabled: boolean) {
   const collector = framePhaseProbe();
   for (const [ctor, key, label] of [
     [ECS.ApplyEdits, 'execute', 'edit.apply'],
+    [ECS.API, 'updateNodes', 'edit.nodes'],
+    [ECS.API, 'record', 'edit.record'],
+    [Store, 'commit', 'history.commit'],
+    [Snapshot, 'maybeClone', 'history.snapshot'],
+    [Snapshot, 'maybeCreateElementsSnapshot', 'history.elements'],
     [ECS.ComputeCamera, 'execute', 'camera.derive'],
     [ECS.ComputeBounds, 'execute', 'bounds.derive'],
     [ECS.ViewportCulling, 'execute', 'visibility.cull'],
@@ -93,6 +111,9 @@ function profile(enabled: boolean) {
     [ECS.MeshPipeline, 'renderCamera', 'render.camera'],
     [ECS.BatchManager, 'plan', 'batch.plan'],
     [ECS.BatchManager, 'flushDrawcalls', 'batch.submit'],
+    [PathDrawcall, 'prepareGeometry', 'path.precision'],
+    [StrokeBatch, 'prepareGeometry', 'stroke.prepare'],
+    [SmoothPolyline, 'createGeometry', 'stroke.geometry'],
   ] as const)
     collector.wrap(ctor.prototype, key, label);
   Drawcall.prototype.submit = function (
@@ -117,6 +138,12 @@ function state() {
   const camera = runtime.api?.getAppState();
   return {
     count: nodes.length,
+    documentVersions: {
+      present: nodes.filter((node) => node.version !== undefined).length,
+      invalid: nodes.filter(
+        (node) => node.version !== undefined && !Number.isFinite(node.version),
+      ).length,
+    },
     visible,
     view: { x: camera?.cameraX, y: camera?.cameraY, zoom: camera?.cameraZoom },
     canvas: {
@@ -146,10 +173,100 @@ async function end() {
   }
 }
 const harness = {
+  dragTarget() {
+    const candidates = runtime
+      .api!.getNodes()
+      .filter(
+        (n) =>
+          n.id.startsWith('node-') &&
+          !runtime.api!.getEntity(n).has(ECS.Culled),
+      )
+      .map((n) => {
+        const rect = n as ECS.RectSerializedNode;
+        const point = runtime.api!.canvas2Viewport({
+          x: rect.x + rect.width / 2,
+          y: rect.y + rect.height / 2,
+        });
+        return { id: n.id, x: rect.x, y: rect.y, point };
+      })
+      .filter(
+        (n) =>
+          n.point.x > 100 &&
+          n.point.x < canvas.clientWidth - 100 &&
+          n.point.y > 260 &&
+          n.point.y < canvas.clientHeight - 100,
+      );
+    candidates.sort(
+      (a, b) =>
+        Math.hypot(
+          a.point.x - canvas.clientWidth / 2,
+          a.point.y - canvas.clientHeight / 2,
+        ) -
+        Math.hypot(
+          b.point.x - canvas.clientWidth / 2,
+          b.point.y - canvas.clientHeight / 2,
+        ),
+    );
+    if (!candidates.length)
+      throw new Error('No unobscured visible drag target');
+    return candidates[0];
+  },
+  nodePosition(id: string) {
+    const n = runtime.api!.getNodeById(id) as ECS.RectSerializedNode;
+    return { x: n.x, y: n.y };
+  },
+
   state,
   profile,
   begin,
   end,
+  async recordUnchanged(count = 30, warmup = 5) {
+    if (
+      disposed ||
+      count < 2 ||
+      warmup < 0 ||
+      !Number.isInteger(count) ||
+      !Number.isInteger(warmup)
+    )
+      throw new Error('Invalid snapshot capture');
+    const before = state();
+    begin();
+    const original = Snapshot.prototype.maybeClone;
+    const captures: {
+      elapsedMs: number;
+      reused: boolean;
+      elementsReused: boolean;
+    }[] = [];
+    Snapshot.prototype.maybeClone = function (
+      ...args: Parameters<typeof original>
+    ) {
+      const start = performance.now();
+      const next = original.apply(this, args);
+      captures.push({
+        elapsedMs: performance.now() - start,
+        reused: next === this,
+        elementsReused: next.elements === this.elements,
+      });
+      return next;
+    };
+    let frames: Sample[];
+    try {
+      for (let i = 0; i < count + warmup; i++)
+        await runtime.api!.edit(() => {}, { capture: 'NEVER' });
+      frames = await end();
+    } finally {
+      Snapshot.prototype.maybeClone = original;
+      await end();
+    }
+    return {
+      before,
+      after: state(),
+      captures: captures.slice(warmup),
+      captureCount: captures.length,
+      frames: frames.slice(warmup),
+      observerRestored: Snapshot.prototype.maybeClone === original,
+    };
+  },
   async collect(count = 30, warmup = 5) {
     if (count < 2 || warmup < 0) throw new Error('Invalid sample count');
     begin();

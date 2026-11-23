@@ -1110,10 +1110,17 @@ export class API {
     });
   }
 
-  /** Experimental screen-only Path fill instancing; disabled by default. */
+  /** Experimental screen-only Path fill/stroke pages; disabled by default. */
   setPathInstancingEnabled(enabled: boolean) {
     this.runAtNextTick(() => {
       this.#canvas.write(Canvas).pathInstancing = enabled;
+    });
+  }
+
+  /** Experimental screen-only immutable image rectangles; defaults off. */
+  setImageBatchingEnabled(enabled: boolean) {
+    this.runAtNextTick(() => {
+      this.#canvas.write(Canvas).imageBatching = enabled;
     });
   }
 
@@ -2292,7 +2299,7 @@ export class API {
     for (const id of affected) {
       for (const child of children.get(id) ?? []) affected.add(child);
     }
-    const inherited = getComputedInheritGroupWireMap(scene);
+    const inherited = getComputedInheritGroupWireMap(scene, affected);
     for (const node of scene) {
       // Newly created entities already receive computed paint during deserialization.
       // Rewriting them here also unnecessarily requires startup systems to declare

@@ -37,6 +37,13 @@ jest.mock('../../packages/ecs/src/drawcalls/TextBatch', () => ({
     }
   },
 }));
+// Keep the opt-in image renderer isolated with the other mocked drawcalls.
+jest.mock('../../packages/ecs/src/drawcalls/ImageBatch', () => ({
+  ImageBatch: class {},
+}));
+jest.mock('../../packages/ecs/src/utils/image-batching', () => ({
+  invalidateImageRectTexture: jest.fn(),
+}));
 jest.mock('../../packages/ecs/src/components', () => ({
   Circle: class {},
   Renderable: class {},
