@@ -6,6 +6,9 @@ import { settleECSFrames } from './ecs-frames';
 import { setFillLayerDecodedBitmapForUrl } from '../../../packages/ecs/src/utils/fill-layer-image-url-raster';
 // The fork consumes ECS; the retired Core engine is not an executable backend.
 const backend = 'ecs';
+const requestedBackend = new URLSearchParams(location.search).get('backend');
+if (requestedBackend && requestedBackend !== backend)
+  throw new Error('Unsupported renderer: Core is retired in the Tolaria fork.');
 const batchingFixture = new URLSearchParams(location.search).has('batching');
 const privateImages = new URLSearchParams(location.search).has('private');
 const restore: (() => void)[] = [];

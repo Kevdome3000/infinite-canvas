@@ -5,7 +5,7 @@ import pixelmatch from 'pixelmatch';
 import { installProbes } from './fixtures/probes';
 import type {} from './fixtures/glyph-atlas';
 
-for (const backend of ['core', 'ecs'])
+for (const backend of ['ecs'])
   test(`${backend} SDF instance rows match full paint, shadows, attenuation and export`, async ({
     page,
   }) => {
@@ -51,18 +51,16 @@ for (const backend of ['core', 'ecs'])
       await page.evaluate(() => window.mixedRenderer.solidBatching(true));
       equal(changed, await image());
     }
-    const baseline = await page.evaluate(() => window.mixedRenderer.destroy());
+    await page.evaluate(() => window.mixedRenderer.destroy());
     const resources = await page.evaluate(() =>
       window.lifecycleProbes.resources(),
     );
-    if (backend === 'core') expect(resources).toEqual(baseline);
-    else
-      expect(
-        resources.every((c) => Object.values(c.live).every((n) => n === 0)),
-      ).toBe(true);
+    expect(
+      resources.every((c) => Object.values(c.live).every((n) => n === 0)),
+    ).toBe(true);
   });
 
-for (const backend of ['core', 'ecs'])
+for (const backend of ['ecs'])
   test(`${backend} unchanged SDF pages preserve foreground depth after another text is deleted`, async ({
     page,
   }) => {
@@ -88,7 +86,7 @@ for (const backend of ['core', 'ecs'])
     await page.evaluate(() => window.mixedRenderer.destroy());
   });
 
-for (const backend of ['core', 'ecs'])
+for (const backend of ['ecs'])
   test(`${backend} packs only changed SDF rows and resizes solids without rebuilding their page`, async ({
     page,
   }) => {
@@ -112,9 +110,7 @@ for (const backend of ['core', 'ecs'])
     expect(edits.counts).toEqual({ geometryBuilds: 0, packedRows: 12 });
     expect(edits.result.visible).toBe(1000);
     expect(edits.result.native.drawcalls).toBe(407);
-    expect(edits.result.native.bufferBytes).toBe(
-      backend === 'core' ? 1456 : 8008,
-    );
+    expect(edits.result.native.bufferBytes).toBe(8008);
     const before = await page.evaluate(() =>
       window.lifecycleProbes.resources(),
     );
@@ -141,14 +137,34 @@ for (const backend of ['core', 'ecs'])
       PNG.sync.read(Buffer.from(exported.split(',')[1], 'base64')),
       PNG.sync.read(Buffer.from(fullExport.split(',')[1], 'base64')),
     );
-    const baseline = await page.evaluate(() => window.mixedRenderer.destroy());
+    await page.evaluate(() => window.mixedRenderer.destroy());
     const resources = await page.evaluate(() =>
       window.lifecycleProbes.resources(),
     );
-    if (backend === 'core') expect(resources).toEqual(baseline);
-    else
-      expect(
-        resources.every((c) => Object.values(c.live).every((n) => n === 0)),
-      ).toBe(true);
+    expect(
+      resources.every((c) => Object.values(c.live).every((n) => n === 0)),
+    ).toBe(true);
     expect(errors).toEqual([]);
+  });
+
+// Unsupported requests must never be silently measured or labelled as ECS.
+for (const fixture of ['glyph-atlas', 'image-sharing'])
+  test(`${fixture} rejects the retired Core backend before renderer creation`, async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.addInitScript(installProbes);
+    await page.goto(`/${fixture}.html?backend=core`);
+    await expect
+      .poll(() => errors)
+      .toContain('Unsupported renderer: Core is retired in the Tolaria fork.');
+    expect(
+      await page.evaluate(() => window.lifecycleProbes.resources()),
+    ).toEqual([]);
+    expect(
+      await page.evaluate(
+        () => 'mixedRenderer' in window || 'imageSharing' in window,
+      ),
+    ).toBe(false);
   });

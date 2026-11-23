@@ -6,7 +6,7 @@ import { writeFileSync } from 'node:fs';
 import { installProbes } from './fixtures/probes';
 import type {} from './fixtures/glyph-atlas';
 
-for (const backend of ['core', 'ecs']) {
+for (const backend of ['ecs']) {
   test(`${backend} ordered text batches preserve full pixels, edits, barriers, exports and ownership`, async ({
     page,
   }, testInfo) => {
@@ -113,15 +113,13 @@ for (const backend of ['core', 'ecs']) {
       window.mixedRenderer.removeTexts(1000),
     );
     expect(cleared.visible).toBe(80);
-    const baseline = await page.evaluate(() => window.mixedRenderer.destroy());
+    await page.evaluate(() => window.mixedRenderer.destroy());
     const resources = await page.evaluate(() =>
       window.lifecycleProbes.resources(),
     );
-    if (backend === 'core') expect(resources).toEqual(baseline);
-    else
-      expect(
-        resources.every((c) => Object.values(c.live).every((n) => n === 0)),
-      ).toBe(true);
+    expect(
+      resources.every((c) => Object.values(c.live).every((n) => n === 0)),
+    ).toBe(true);
     expect(errors).toEqual([]);
   });
   test(`${backend} text does not batch across interleaved painter barriers`, async ({
@@ -140,14 +138,13 @@ for (const backend of ['core', 'ecs']) {
     const b = await page.evaluate(() =>
       window.mixedRenderer.measure('pan', 2, 1),
     );
-    // Core switches from global legacy batching to ordered solid pages too.
     expect(b.native.drawcalls).toBeGreaterThanOrEqual(a.native.drawcalls);
     expect(a.native.indices).toBe(b.native.indices);
     await page.evaluate(() => window.mixedRenderer.destroy());
   });
 }
 
-for (const backend of ['core', 'ecs']) {
+for (const backend of ['ecs']) {
   test(`${backend} arbitrary paint edits retain glyph geometry and atlas after a split`, async ({
     page,
   }) => {
@@ -201,17 +198,15 @@ for (const backend of ['core', 'ecs']) {
         threshold: 0.1,
       }),
     ).toBeLessThan(64);
-    const baseline = await page.evaluate(() => window.mixedRenderer.destroy());
+    await page.evaluate(() => window.mixedRenderer.destroy());
     const end = await page.evaluate(() => window.lifecycleProbes.resources());
-    if (backend === 'core') expect(end).toEqual(baseline);
-    else
-      expect(
-        end.every((c) => Object.values(c.live).every((n) => n === 0)),
-      ).toBe(true);
+    expect(end.every((c) => Object.values(c.live).every((n) => n === 0))).toBe(
+      true,
+    );
   });
 }
 
-for (const backend of ['core', 'ecs']) {
+for (const backend of ['ecs']) {
   test(`${backend} resolves one text key per label per edit frame`, async ({
     page,
   }) => {
@@ -234,7 +229,7 @@ for (const backend of ['core', 'ecs']) {
     const after = await page.evaluate(() => window.glyphAtlasProbe());
     expect(frames.visible).toBe(1000);
     expect(frames.native.drawcalls).toBe(407);
-    expect(frames.native.bufferBytes).toBe(backend === 'core' ? 1456 : 8008);
+    expect(frames.native.bufferBytes).toBe(8008);
     expect(frames.webglError).toBe(0);
     expect(after.textBatchKeyChecks - camera.textBatchKeyChecks).toBe(600);
     expect(after.textLayoutChecks - camera.textLayoutChecks).toBe(204);
@@ -245,7 +240,7 @@ for (const backend of ['core', 'ecs']) {
   });
 }
 
-for (const backend of ['core', 'ecs']) {
+for (const backend of ['ecs']) {
   test(`${backend} real painter reorder changes depth and retains full-path pixels`, async ({
     page,
   }) => {
@@ -266,8 +261,7 @@ for (const backend of ['core', 'ecs']) {
     const state = await page.evaluate(() => window.mixedRenderer.state());
     const moved = await page.evaluate(() => window.mixedRenderer.reorderText());
     expect(moved.orderSignals).toBeGreaterThan(state.orderSignals);
-    if (backend === 'ecs')
-      expect(moved.sortInputs).toBeGreaterThan(state.sortInputs);
+    expect(moved.sortInputs).toBeGreaterThan(state.sortInputs);
     const next = await page.evaluate(() => window.mixedRenderer.textOrder());
     expect(next.at(-1)).toBe(order[0]);
     expect(next).not.toEqual(order);
@@ -287,3 +281,20 @@ for (const backend of ['core', 'ecs']) {
     await page.evaluate(() => window.mixedRenderer.destroy());
   });
 }
+
+// A retired renderer request must never produce an ECS-labelled success.
+test('retired Core request rejects before text renderer initialization', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(installProbes);
+  await page.goto('/glyph-atlas.html?backend=core');
+  await expect
+    .poll(() => errors)
+    .toContain('Unsupported renderer: Core is retired in the Tolaria fork.');
+  expect(await page.evaluate(() => window.lifecycleProbes.resources())).toEqual(
+    [],
+  );
+  expect(await page.evaluate(() => 'mixedRenderer' in window)).toBe(false);
+});

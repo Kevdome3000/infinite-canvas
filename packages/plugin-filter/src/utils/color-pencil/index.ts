@@ -97,7 +97,7 @@ export function imageDataToColorPencilProcessed(
   const small = downscaleImageData(src, maxEdge);
   const texture = pencil ?? getColorPencilTextureData() ?? createProceduralPencilTexture();
   const outSmall = pencilDrawing(small.data, small.width, small.height, texture, params);
-  const processed = new ImageData(outSmall, small.width, small.height);
+  const processed = new ImageData(new Uint8ClampedArray(outSmall), small.width, small.height);
   return upscaleImageData(processed, width, height);
 }
 

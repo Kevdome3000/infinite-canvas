@@ -3,7 +3,7 @@ import { test } from '../isolated-webkit-test';
 import { installProbes } from './fixtures/probes';
 import type {} from './fixtures/glyph-atlas';
 
-for (const backend of ['core', 'ecs']) {
+for (const backend of ['ecs']) {
   test(`${backend} optional phase scopes preserve pixels, native work and teardown`, async ({
     page,
   }) => {
@@ -29,9 +29,7 @@ for (const backend of ['core', 'ecs']) {
     );
     expect(profiled.phaseSamples).toHaveLength(2);
     for (const frame of profiled.phaseSamples) {
-      expect(
-        frame[backend === 'core' ? 'core.render' : 'edit.apply'].calls,
-      ).toBe(1);
+      expect(frame['edit.apply'].calls).toBe(1);
       expect(frame['batch.submit'].calls).toBeGreaterThan(0);
     }
     expect(profiled.native).toEqual(control.native);
@@ -46,14 +44,29 @@ for (const backend of ['core', 'ecs']) {
     expect(restored.native).toEqual(control.native);
     // Destruction must also restore any still-enabled profiling wrappers.
     await page.evaluate(() => window.mixedRenderer.profile(true));
-    const baseline = await page.evaluate(() => window.mixedRenderer.destroy());
+    await page.evaluate(() => window.mixedRenderer.destroy());
     const resources = await page.evaluate(() =>
       window.lifecycleProbes.resources(),
     );
-    if (backend === 'core') expect(resources).toEqual(baseline);
-    else
-      expect(
-        resources.every((c) => Object.values(c.live).every((n) => n === 0)),
-      ).toBe(true);
+    expect(
+      resources.every((c) => Object.values(c.live).every((n) => n === 0)),
+    ).toBe(true);
   });
 }
+
+// A retired renderer request must never produce an ECS-labelled success.
+test('retired Core request rejects before text renderer initialization', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(installProbes);
+  await page.goto('/glyph-atlas.html?backend=core');
+  await expect
+    .poll(() => errors)
+    .toContain('Unsupported renderer: Core is retired in the Tolaria fork.');
+  expect(await page.evaluate(() => window.lifecycleProbes.resources())).toEqual(
+    [],
+  );
+  expect(await page.evaluate(() => 'mixedRenderer' in window)).toBe(false);
+});

@@ -3,12 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { PNG } from 'pngjs';
 import { installProbes } from '../__tests__/browser/fixtures/probes';
 import { percentile } from '../examples/workflow-canvas/graph';
 import type {} from '../__tests__/browser/fixtures/image-sharing';
 
-test('paired Core/ECS ordered image pages with six alternating immutable sources', async ({
+test('ECS ordered image pages with six alternating immutable sources', async ({
   browser,
 }) => {
   test.setTimeout(300000);
@@ -26,7 +25,7 @@ test('paired Core/ECS ordered image pages with six alternating immutable sources
   const results: unknown[] = [],
     references = new Map<string, Buffer>();
   mkdirSync(dirname(output), { recursive: true });
-  for (const backend of ['core', 'ecs'])
+  for (const backend of ['ecs'])
     for (const enabled of [false, true]) {
       const page = await browser.newPage({
         viewport: { width: 1000, height: 760 },
@@ -46,10 +45,7 @@ test('paired Core/ECS ordered image pages with six alternating immutable sources
         await page.evaluate(() => window.imageSharing.configure(1000, true, 6));
         const setupWallMs = Date.now() - start;
         const image = await page.evaluate(() => window.imageSharing.screen());
-        const rgba =
-          typeof image === 'string'
-            ? PNG.sync.read(Buffer.from(image.split(',')[1], 'base64')).data
-            : Buffer.from(image.rgba, 'base64');
+        const rgba = Buffer.from(image.rgba, 'base64');
         if (!enabled) references.set(backend, rgba);
         const reference = references.get(backend)!;
         let differentPixels = 0;
@@ -76,12 +72,9 @@ test('paired Core/ECS ordered image pages with six alternating immutable sources
           window.imageSharing.dispose(),
         );
         expect(teardown.restored).toBe(true);
-        if (backend === 'core')
-          expect(teardown.remaining).toEqual(teardown.baseline);
-        else
-          expect(
-            await page.evaluate(() => window.lifecycleProbes.leaks()),
-          ).toEqual([]);
+        expect(
+          await page.evaluate(() => window.lifecycleProbes.leaks()),
+        ).toEqual([]);
         expect(errors).toEqual([]);
         const row = {
           backend,
@@ -101,7 +94,7 @@ test('paired Core/ECS ordered image pages with six alternating immutable sources
             {
               ...provenance,
               protocol:
-                '1000 visible ordered image rectangles, six alternating immutable PNG sources; 15 warmup + 30 measured small pans; Core synchronous render, ECS complete async world.execute',
+                '1000 visible ordered image rectangles, six alternating immutable PNG sources; 15 warmup + 30 measured small pans; ECS complete async world.execute; Core retired and not measured',
               results,
             },
             null,
