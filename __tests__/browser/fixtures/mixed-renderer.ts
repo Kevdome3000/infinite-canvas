@@ -15,6 +15,7 @@ import {
   Culled,
   ComputedLOD,
   Pen,
+  ThemeMode,
   CheckboardStyle,
   type SerializedNode,
   type TextSerializedNode,
@@ -30,6 +31,9 @@ const element = document.querySelector('canvas')!;
 const backend = new URLSearchParams(location.search).get('backend') ?? 'ecs';
 if (backend !== 'ecs')
   throw new Error('Unsupported renderer: Core is retired in the Tolaria fork.');
+const startupBackground = new URLSearchParams(location.search).get(
+  'startupBackground',
+);
 const width = 960,
   height = 640;
 element.width = width;
@@ -80,6 +84,15 @@ if (backend === 'ecs') {
       api.setAppState({
         penbarSelected: Pen.SELECT,
         checkboardStyle: CheckboardStyle.NONE,
+        ...(startupBackground === null
+          ? {}
+          : {
+              themeMode: ThemeMode.LIGHT,
+              theme: {
+                mode: ThemeMode.LIGHT,
+                colors: { light: { background: startupBackground } },
+              },
+            }),
       });
     }
   }
@@ -95,7 +108,7 @@ if (backend === 'ecs') {
 }
 if (!probe.ready()) throw new Error('The mixed benchmark requires WebGL2.');
 
-export type MixedOperation = 'pan' | 'zoom' | 'edit';
+export type MixedOperation = 'pan' | 'zoom' | 'edit' | 'idle';
 export type MixedLayout = 'grouped' | 'interleaved';
 const points: [number, number][] = Array.from({ length: 128 }, (_, i) => [
   (i * 20) / 127,
@@ -305,7 +318,7 @@ function ecsAction(e: API, operation: MixedOperation, index: number) {
     );
 }
 async function measure(operation: MixedOperation, samples = 30, warmup = 15) {
-  if (!['pan', 'zoom', 'edit'].includes(operation) || samples < 2 || warmup < 1)
+  if (!['pan', 'zoom', 'edit', 'idle'].includes(operation) || samples < 2 || warmup < 1)
     throw new Error('Invalid benchmark parameters');
   const phaseSamples: FramePhases[] = [];
   const times: number[] = [],
@@ -744,6 +757,16 @@ const harness = {
   cameraAway,
   documentSnapshot,
   restoreDocument,
+  async startupFrame() {
+    await settleECSFrames(api!, 2);
+    return state();
+  },
+  async handMode() {
+    await api!.edit(
+      (editor) => editor.setAppState({ penbarSelected: Pen.HAND }),
+      { capture: 'NEVER' },
+    );
+  },
   async resizeSolid(width: number, height: number) {
     if (nodes[0]?.type !== 'rect')
       throw new Error('Resize probe requires a leading rectangle.');
