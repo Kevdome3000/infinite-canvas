@@ -10,14 +10,14 @@ declare global {
   }
 }
 
-for (const mode of ['fixed', 'transient'] as const) {
+for (const mode of ['fixed', 'transient', 'phases'] as const) {
   test(`ECS ${mode} camera replay preserves document, export and ownership`, async ({
     page,
   }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.addInitScript(installProbes, { resourceStacks: false });
-    await page.goto('/polyline-lod.html');
+    await page.goto(mode === 'phases' ? '/polyline-lod.html?cameraPhases=1' : '/polyline-lod.html');
     await expect(page.locator('#status')).toHaveText('Ready');
     await page.evaluate(async (nodes) => {
       await window.polylineLOD.document(nodes);
@@ -52,6 +52,14 @@ for (const mode of ['fixed', 'transient'] as const) {
         i === 1 ? [] : Array.from({ length: 24 }, (_, index) => index),
       );
       if (i === 0) expect(completed.data.native.drawcalls).toBe(0);
+      for (const frame of row.frames) {
+        expect(frame.startedAt + frame.elapsed).toBeCloseTo(frame.completedAt, 3);
+        expect(frame.observedAt - frame.completedAt).toBeCloseTo(frame.observationMs, 3);
+        if (mode === 'phases') {
+          expect(frame.data.phaseDetail).toBe('camera');
+          expect(frame.data.phases['native.draw']?.calls ?? 0).toBe(frame.data.native.drawcalls);
+        }
+      }
     }
     expect(await page.evaluate(() => window.polylineLOD.export(false))).toBe(
       raster,
