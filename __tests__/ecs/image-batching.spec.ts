@@ -17,6 +17,7 @@ import { ImageBatch } from '../../packages/ecs/src/drawcalls/ImageBatch';
 import * as packing from '../../packages/ecs/src/utils/image-batching';
 import { setFillLayerDecodedBitmapForUrl } from '../../packages/ecs/src/utils/fill-layer-image-url-raster';
 import { imageBatchContract } from '../contracts/image-batching';
+import * as svgResource from '../../packages/ecs/src/utils/fillImageSvgReraster';
 imageBatchContract(packing);
 const previous = globalThis.ImageBitmap;
 class Bitmap {
@@ -29,8 +30,13 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.ImageBitmap = previous;
 });
-const api = { getNodeByEntity: () => undefined } as API;
+const api = {
+  getNodeByEntity: () => undefined,
+  getNodes: () => [],
+  getEntityCommands: () => new Map(),
+} as unknown as API;
 let generation = 0;
+let entityId = 0;
 function rect(source = 0) {
   const url = 'image-batch-' + generation + '-' + source + '.png';
   if (source < 9)
@@ -46,9 +52,12 @@ function rect(source = 0) {
     [Stroke, { width: 1, alignment: 'center', dasharray: [0, 0] }],
     [Opacity, { opacity: 1 }],
   ]);
+  const id = entityId++;
   return {
     data,
     entity: {
+      __id: id,
+      isSame: (other: Entity) => other.__id === id,
       has: (c: unknown) => data.has(c),
       hasSomeOf: (...cs: unknown[]) => cs.some((c) => data.has(c)),
       read: (c: unknown) => {
@@ -161,3 +170,143 @@ it('reuses raster descriptions on visibility plans and invalidates them on mater
   packing.imageRectTexture(r.entity, editor);
   expect(lookup).toHaveBeenCalledTimes(3);
 });
+
+it('resolves image tokens once per dirty plan and repartitions edited raster variants', () => {
+  const nodes = Array.from({ length: 300 }, (_, i) => rect(i % 6));
+  const descriptions = jest.spyOn(packing, 'imageRectTexture');
+  const b = manager();
+  b.setImageBatchingEnabled(true);
+  try {
+    nodes.forEach((n) => b.add(n.entity));
+    expect(calls(b).map((d) => d.shapes.length)).toEqual([256, 44]);
+    expect(descriptions).toHaveBeenCalledTimes(300);
+    descriptions.mockClear();
+    calls(b);
+    expect(descriptions).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) {
+      nodes[i].data.set(FillLayers, rect(6 + i).data.get(FillLayers));
+      nodes[i].data.set(MaterialDirty, {});
+      b.add(nodes[i].entity);
+    }
+    expect(calls(b).map((d) => d.shapes.length)).toEqual([8, 256, 36]);
+    expect(descriptions).toHaveBeenCalledTimes(300);
+    for (const node of nodes)
+      expect(
+        descriptions.mock.calls.filter(([shape]) => shape === node.entity),
+      ).toHaveLength(1);
+  } finally {
+    descriptions.mockRestore();
+  }
+});
+
+it('uses one current wire snapshot for dirty image planning and refreshes in-place option edits', () => {
+  const nodes = Array.from({ length: 300 }, (_, i) => rect(i % 6));
+  const wire = nodes.map((n, i) => ({
+    id: String(i),
+    type: 'rect',
+    fills: [
+      {
+        type: 'image',
+        value: n.data.get(FillLayers).layers[0].value,
+        objectFit: 'contain',
+        objectPosition: '20% 70%',
+      },
+    ],
+  }));
+  const commands = new Map(
+    nodes.map((n, i) => [String(i), { id: () => n.entity }]),
+  );
+  const editor = {
+    getNodes: jest.fn(() => wire),
+    getEntityCommands: jest.fn(() => commands),
+    getNodeByEntity: jest.fn(() => {
+      throw new Error('unexpected linear scene lookup');
+    }),
+  } as unknown as API;
+  const b = new BatchManager(null, null, null, null, editor);
+  managers.push(b);
+  b.setImageBatchingEnabled(true);
+  nodes.forEach((n) => b.add(n.entity));
+  expect(calls(b).map((d) => d.shapes.length)).toEqual([256, 44]);
+  const first = packing.imageRectTexture(nodes[0].entity, editor);
+  expect(JSON.parse(first.key).slice(4, 6)).toEqual(['contain', '20% 70%']);
+  expect(editor.getNodes).toHaveBeenCalledTimes(1);
+  expect(editor.getEntityCommands).toHaveBeenCalledTimes(1);
+  expect(editor.getNodeByEntity).not.toHaveBeenCalled();
+  wire[0].fills[0].objectFit = 'cover';
+  wire[0].fills[0].objectPosition = '80% 30%';
+  nodes[0].data.set(MaterialDirty, {});
+  b.add(nodes[0].entity);
+  calls(b);
+  const edited = packing.imageRectTexture(nodes[0].entity, editor);
+  expect(JSON.parse(edited.key).slice(4, 6)).toEqual(['cover', '80% 30%']);
+  expect(edited).not.toBe(first);
+  expect(editor.getNodes).toHaveBeenCalledTimes(2);
+  expect(editor.getNodeByEntity).not.toHaveBeenCalled();
+});
+
+it('classifies a live layer URL once and observes URL edits and layer replacement', () => {
+  const shape = rect();
+  const fills = shape.data.get(FillLayers);
+  const layer = fills.layers[0];
+  const url = layer.value;
+  const classify = jest.spyOn(svgResource, 'isLikelySvgResourceUrl');
+  try {
+    for (let i = 0; i < 5; i++) {
+      expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+    }
+    expect(classify).toHaveBeenCalledTimes(1);
+    layer.value = '/new-source.SVG?version=2';
+    expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+    expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+    expect(classify).toHaveBeenCalledTimes(2);
+    layer.value = url;
+    expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+    expect(classify).toHaveBeenCalledTimes(3);
+    fills.layers = [{ ...layer }];
+    expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+    expect(classify).toHaveBeenCalledTimes(4);
+  } finally {
+    classify.mockRestore();
+  }
+});
+
+it('rechecks decode, bitmap closure, dimensions, paint and transform after URL classification', () => {
+  const shape = rect(10);
+  const url = shape.data.get(FillLayers).layers[0].value;
+  // A negative eligibility result must not hide a later decoded source.
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  const bitmap = new Bitmap();
+  setFillLayerDecodedBitmapForUrl(url, bitmap as unknown as ImageBitmap);
+  expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+  bitmap.width = 0;
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  setFillLayerDecodedBitmapForUrl(url, new Bitmap() as unknown as ImageBitmap);
+  expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+  shape.data.get(Rect).width = 0;
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  shape.data.get(Rect).width = 24;
+  const layer = shape.data.get(FillLayers).layers[0];
+  layer.blendMode = 'multiply';
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  layer.blendMode = 'normal';
+  layer.enabled = false;
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  layer.enabled = true;
+  expect(packing.eligibleImageRect(shape.entity)).toBe(true);
+  shape.data.set(Filter, {});
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  shape.data.delete(Filter);
+  shape.data.get(GlobalTransform).matrix.m00 = 0;
+  expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+});
+
+it.each([undefined, null, 42, ''])(
+  'keeps malformed or absent image URLs on the full path: %p',
+  (value) => {
+    const shape = rect();
+    shape.data.get(FillLayers).layers[0].value = value;
+    expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+    expect(packing.eligibleImageRect(shape.entity)).toBe(false);
+  },
+);

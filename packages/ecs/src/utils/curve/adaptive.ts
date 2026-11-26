@@ -5,6 +5,8 @@ import { QuadraticBezierCurve } from './quadratic-bezier-curve';
 import { EllipseCurve } from './ellipse-curve';
 
 type Point = [number, number];
+// The third component is the length, reused by all angle comparisons.
+type Tangent = [number, number, number];
 export type PathPoints = Point[][];
 
 // Physical pixels. Half is reserved for the centerline, half for stroke joins.
@@ -15,6 +17,10 @@ const MAX_DEPTH = 16;
 const MAX_SEGMENTS = 4096;
 const TAU = Math.PI * 2;
 const pointAt = (curve: Curve, t: number) => curve.getPoint(t, [0, 0]) as Point;
+
+function midpoint(a: Point, b: Point): Point {
+  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+}
 
 function controls(curve: Curve): Point[] | undefined {
   if (curve instanceof CubicBezierCurve)
@@ -43,8 +49,12 @@ function distanceToSegment(p: Point, a: Point, b: Point) {
   return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
 }
 
-function angle(a: Point, b: Point) {
-  const length = Math.hypot(...a) * Math.hypot(...b);
+function tangent(dx: number, dy: number): Tangent {
+  return [dx, dy, Math.hypot(dx, dy)];
+}
+
+function angle(a: Tangent, b: Tangent) {
+  const length = a[2] * b[2];
   return length
     ? Math.acos(Math.max(-1, Math.min(1, (a[0] * b[0] + a[1] * b[1]) / length)))
     : 0;
@@ -100,15 +110,23 @@ export function flattenPath(
       if (flat && strokeRadius > 0) {
         const edges = p
           .slice(1)
-          .map((v, i): Point => [v[0] - p[i][0], v[1] - p[i][1]])
+          .map((v, i) => tangent(v[0] - p[i][0], v[1] - p[i][1]))
           .filter((v) => v[0] !== 0 || v[1] !== 0);
-        const chord: Point = [last[0] - first[0], last[1] - first[1]];
-        tangentsOK =
-          edges.every((a) => edges.every((b) => angle(a, b) <= turnLimit)) &&
-          (!start || !edges.length || angle(edges[0], chord) <= endLimit) &&
-          (!end ||
-            !edges.length ||
-            angle(edges[edges.length - 1], chord) <= endLimit);
+        // angle(a,b) is symmetric; retain every diagonal for its rounding.
+        for (let i = 0; i < edges.length && tangentsOK; i++) {
+          for (let j = i; j < edges.length; j++) {
+            if (!(angle(edges[i], edges[j]) <= turnLimit)) {
+              tangentsOK = false;
+              break;
+            }
+          }
+        }
+        if (tangentsOK && edges.length && (start || end)) {
+          const chord = tangent(last[0] - first[0], last[1] - first[1]);
+          tangentsOK =
+            (!start || angle(edges[0], chord) <= endLimit) &&
+            (!end || angle(edges[edges.length - 1], chord) <= endLimit);
+        }
       }
       if (depth === MAX_DEPTH || splitsLeft === 0 || (flat && tangentsOK)) {
         append(last);
@@ -116,20 +134,20 @@ export function flattenPath(
       }
       splitsLeft--;
       // de Casteljau retains loops, inflections and collinear reversals.
-      const left = [first],
-        right = [last];
-      let row = p;
-      while (row.length > 1) {
-        row = row
-          .slice(1)
-          .map(
-            (v, i): Point => [(row[i][0] + v[0]) / 2, (row[i][1] + v[1]) / 2],
-          );
-        left.push(row[0]);
-        right.unshift(row[row.length - 1]);
+      // Exact quadratic/cubic triangles avoid temporary rows and row slices.
+      const a = midpoint(first, p[1]);
+      const b = midpoint(p[1], p[2]);
+      const ab = midpoint(a, b);
+      if (p.length === 3) {
+        bezier([first, a, ab], depth + 1, start, false);
+        bezier([ab, b, last], depth + 1, false, end);
+      } else {
+        const c = midpoint(p[2], last);
+        const bc = midpoint(b, c);
+        const middle = midpoint(ab, bc);
+        bezier([first, a, ab, middle], depth + 1, start, false);
+        bezier([middle, bc, c, last], depth + 1, false, end);
       }
-      bezier(left, depth + 1, start, false);
-      bezier(right, depth + 1, false, end);
     };
     path.curves.forEach((curve) => {
       splitsLeft = MAX_SEGMENTS - 1;

@@ -44,6 +44,18 @@ import { upload2DRasterCanvasToTexture } from './rasterCanvasTextureUpload';
 import { getDevicePixelRatioForRaster } from './fillImageTextureSize';
 import { getSdfGeometryBoundsForFilter } from './solidShapeRasterForFilter';
 
+// URL classification is independent of the decoded bitmap and all shape state.
+// Weak layer keys retain neither entities nor images; in-place URL edits replace
+// the sole saved value. Eligibility itself must always be checked again.
+const svgImageLayers = new WeakMap<object, { url: string; isSvg: boolean }>();
+function isSvgImageLayer(layer: { value: string }) {
+  const previous = svgImageLayers.get(layer);
+  if (previous && previous.url === layer.value) return previous.isSvg;
+  const isSvg = isLikelySvgResourceUrl(layer.value);
+  svgImageLayers.set(layer, { url: layer.value, isSvg });
+  return isSvg;
+}
+
 export function eligibleImageRect(shape: Entity) {
   if (
     !shape.has(Rect) ||
@@ -70,7 +82,7 @@ export function eligibleImageRect(shape: Entity) {
     layers.length !== 1 ||
     layers[0].type !== 'image' ||
     (layers[0].blendMode && layers[0].blendMode !== 'normal') ||
-    isLikelySvgResourceUrl(layers[0].value) ||
+    isSvgImageLayer(layers[0]) ||
     !isImmutableImage(getFillLayerDecodedBitmap(layers[0].value))
   )
     return false;
@@ -121,7 +133,11 @@ export function invalidateImageRectTexture(shape: Entity) {
 }
 
 /** Avoid document lookups and option resolution on camera/culling-only replans. */
-export function imageRectTexture(shape: Entity, api: API) {
+export function imageRectTexture(
+  shape: Entity,
+  api: API,
+  lookup?: (entity: Entity) => ReturnType<API['getNodeByEntity']>,
+) {
   const layer = getEnabledFillLayers(shape)[0];
   if (layer.type !== 'image') throw new Error('Expected one image layer');
   const source = getFillLayerDecodedBitmap(layer.value)!;
@@ -145,7 +161,10 @@ export function imageRectTexture(shape: Entity, api: API) {
     previous.adapter === adapter
   )
     return previous.value;
-  const value = createImageRectTexture(shape, api);
+  const opts = resolveImageFillRasterOptions(api, shape, layer, lookup);
+  // Resolve before entering the lease factory: no returned texture callback can
+  // retain the planning lookup or its full scene snapshot.
+  const value = createImageRectTexture(shape, opts);
   rasterDescriptions.set(shape, {
     api,
     layer,
@@ -162,11 +181,13 @@ export function imageRectTexture(shape: Entity, api: API) {
 }
 
 /** Use exactly the ordinary SDF raster variant and its ref-counted texture pool. */
-function createImageRectTexture(shape: Entity, api: API) {
+function createImageRectTexture(
+  shape: Entity,
+  opts: ReturnType<typeof resolveImageFillRasterOptions>,
+) {
   const layer = getEnabledFillLayers(shape)[0];
   if (layer.type !== 'image') throw new Error('Expected one image layer');
   const source = getFillLayerDecodedBitmap(layer.value)!;
-  const opts = resolveImageFillRasterOptions(api, shape, layer);
   const b = getSdfGeometryBoundsForFilter(shape);
   const { width, height } = resolveFillLayerImageRasterPixelSize(
     layer.value,
@@ -252,6 +273,19 @@ export function imageBatchRow(
     alignment,
     ...stroke,
   ];
+}
+
+/** Reuse the adjacent candidate/member description inside one synchronous plan. */
+export function reuseAdjacentImageTokens<T>(resolve: (shape: T) => string) {
+  let previous: T | undefined;
+  let previousToken: string | undefined;
+  return (shape: T) => {
+    if (previousToken !== undefined && previous === shape) return previousToken;
+    const token = resolve(shape);
+    previous = shape;
+    previousToken = token;
+    return token;
+  };
 }
 
 /** Plan arrays are append-only and freshly allocated for every dirty plan. */

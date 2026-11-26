@@ -1,4 +1,4 @@
-import { appendStrokeInstances } from '../utils/stroke-batching';
+import { packStrokeInstances, type StrokePart } from '../utils/stroke-batching';
 import {
   type RenderPass,
   Buffer,
@@ -274,8 +274,8 @@ export class SmoothPolyline extends PathDrawcall {
   }
 
   instanced = false;
-  pointsBuffer: number[] = [];
-  travelBuffer: number[] = [];
+  pointsBuffer: number[] | Float32Array = [];
+  travelBuffer: number[] | Float32Array = [];
 
   get instanceCount() {
     if (this.strokeBatch) return this.pointsBuffer.length / 15;
@@ -284,29 +284,35 @@ export class SmoothPolyline extends PathDrawcall {
 
   protected pathStroke = true;
 
+  protected getStrokeBuffers(shape: Entity) {
+    return updateBuffer(
+      shape,
+      shape.has(Rough) &&
+        ((shape.hasSomeOf(Circle, Ellipse, Path) && this.index === 2) ||
+          (shape.has(Rect) && this.index !== 2) ||
+          shape.has(Polyline) ||
+          shape.has(Line)),
+      this.pathPoints.get(shape),
+      this.polylinePoints.get(shape),
+    );
+  }
+
   createGeometry(): void {
     const indices: number[] = [];
+    const parts: StrokePart[] | undefined = this.strokeBatch ? [] : undefined;
     const pointsBuffer: number[] = [];
     const travelBuffer: number[] = [];
     let offset = 0;
     this.shapes.forEach((shape: Entity) => {
-      const { pointsBuffer: pBuffer, travelBuffer: tBuffer } = updateBuffer(
-        shape,
-        shape.has(Rough) &&
-          ((shape.hasSomeOf(Circle, Ellipse, Path) && this.index === 2) ||
-            (shape.has(Rect) && this.index !== 2) ||
-            shape.has(Polyline) ||
-            shape.has(Line)),
-        this.pathPoints.get(shape),
-        this.polylinePoints.get(shape),
-      );
+      const { pointsBuffer: pBuffer, travelBuffer: tBuffer } =
+        this.getStrokeBuffers(shape);
 
-      if (this.strokeBatch) {
+      if (parts) {
         const { matrix: m } = shape.read(GlobalTransform);
-        appendStrokeInstances(
-          pBuffer,
-          tBuffer,
-          [
+        parts.push({
+          points: pBuffer,
+          travel: tBuffer,
+          translationAndOrder: [
             m.m20,
             m.m21,
             ((shape.has(GlobalRenderOrder)
@@ -315,10 +321,7 @@ export class SmoothPolyline extends PathDrawcall {
               0.1) /
               ZINDEX_FACTOR,
           ],
-          3,
-          pointsBuffer,
-          travelBuffer,
-        );
+        });
       } else {
         pointsBuffer.push(...pBuffer);
         travelBuffer.push(...tBuffer);
@@ -346,8 +349,9 @@ export class SmoothPolyline extends PathDrawcall {
       offset += 9;
     });
     this.indexBufferData = new Uint32Array(indices);
-    this.pointsBuffer = pointsBuffer;
-    this.travelBuffer = travelBuffer;
+    const packed = parts ? packStrokeInstances(parts, 3) : undefined;
+    this.pointsBuffer = packed?.points ?? pointsBuffer;
+    this.travelBuffer = packed?.travel ?? travelBuffer;
 
     if (this.strokeBatch) {
       this.prepareBatchBuffers();
@@ -384,14 +388,17 @@ export class SmoothPolyline extends PathDrawcall {
       });
     }
 
+    // Page assembly already produced the final owned Float32 snapshots.
+    const batchData = packed?.points;
+    const batchTravel = packed?.travel;
     this.#segmentsBuffer.setSubData(
       0,
-      new Uint8Array(new Float32Array(this.pointsBuffer).buffer),
+      new Uint8Array((batchData ?? new Float32Array(this.pointsBuffer)).buffer),
     );
 
     this.#travelBuffer.setSubData(
       0,
-      new Uint8Array(new Float32Array(this.travelBuffer).buffer),
+      new Uint8Array((batchTravel ?? new Float32Array(this.travelBuffer)).buffer),
     );
 
     this.vertexBufferOffsets = [0, 4 * 3, 4 * 5, 4 * 6, 4 * 9, 0, 0];
@@ -404,9 +411,6 @@ export class SmoothPolyline extends PathDrawcall {
       this.#vertexNumBuffer,
       this.#travelBuffer,
     ];
-    const batchData = this.strokeBatch
-      ? new Float32Array(this.pointsBuffer)
-      : undefined;
     this.vertexBufferDatas = [
       batchData ?? new Float32Array(this.pointsBuffer),
       batchData ?? new Float32Array(this.pointsBuffer),
@@ -414,7 +418,7 @@ export class SmoothPolyline extends PathDrawcall {
       batchData ?? new Float32Array(this.pointsBuffer),
       batchData ?? new Float32Array(this.pointsBuffer),
       new Float32Array([0, 1, 2, 3, 4, 5, 6, 7, 8]),
-      new Float32Array(this.travelBuffer),
+      batchTravel ?? new Float32Array(this.travelBuffer),
     ];
 
     this.vertexBufferDescriptors = [
