@@ -1,3 +1,16 @@
+import { drawingBufferMode } from './drawing-buffer-tools.mjs';
+import { readDrawingBufferContext } from '../__tests__/browser/fixtures/drawing-buffer';
+import { workflowCompositionMode } from './workflow-composition-tools.mjs';
+import { summarizeWorkflowComposition } from './workflow-input-tools.mjs';
+import {
+  installWorkflowComposition,
+  type CompositionCondition,
+} from '../__tests__/browser/fixtures/workflow-composition';
+import {
+  strokeUploadMode,
+  summarizeStrokeUploads,
+} from './stroke-upload-tools.mjs';
+import { installStrokeUploadProbe } from '../__tests__/browser/fixtures/stroke-upload-probe';
 import { cameraPhaseMode, sumCameraPhases } from './camera-phase-tools.mjs';
 import { startCameraTimeline } from './camera-timeline';
 import { test, expect } from '@playwright/test';
@@ -14,7 +27,12 @@ import type {} from '../examples/workflow-canvas/benchmark-entry';
 test('trusted Workflow wheel path preserves the document and GPU ownership', async ({
   browser,
 }) => {
+  const preserveDrawingBuffer = drawingBufferMode();
+  const compositionMode = workflowCompositionMode() as
+    | CompositionCondition
+    | undefined;
   const phaseMode = cameraPhaseMode();
+  const uploadMode = strokeUploadMode();
   const count = Number(process.env.WORKFLOW_INPUT_COUNT ?? 2400);
   if (![24, 2400].includes(count))
     throw new Error('Use 24 for correctness or 2400 for the benchmark');
@@ -31,7 +49,22 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
     execFileSync('git', args, { encoding: 'utf8' }).trim();
   const capture = {
     schema: 1,
-    mode: phaseMode
+    preserveDrawingBuffer,
+    drawingBufferContext: undefined as
+      | ReturnType<typeof readDrawingBufferContext>
+      | undefined,
+    drawingBufferContextAfter: undefined as
+      | ReturnType<typeof readDrawingBufferContext>
+      | undefined,
+    uploadProbeRestored: undefined as boolean | undefined,
+    composition: undefined as
+      | Awaited<ReturnType<typeof installWorkflowComposition>>['metadata']
+      | undefined,
+    mode: compositionMode
+      ? 'workflow-composition-diagnostic'
+      : uploadMode
+      ? 'stroke-upload-diagnostic'
+      : phaseMode
       ? 'camera-phase-diagnostic'
       : process.env.CAMERA_TIMELINE_DIR
       ? 'camera-timeline-diagnostic'
@@ -59,11 +92,18 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
       join(directory, 'workflow-input.json'),
       JSON.stringify(capture, null, 2) + '\n',
     );
+  let composition:
+    | Awaited<ReturnType<typeof installWorkflowComposition>>
+    | undefined;
   let timeline: Awaited<ReturnType<typeof startCameraTimeline>>;
   try {
+    if (uploadMode) await installStrokeUploadProbe(page);
     await page.addInitScript(installProbes, { resourceStacks: false });
     await page.goto(
-      phaseMode ? '/?imageBatching=1&cameraPhases=1' : '/?imageBatching=1',
+      (phaseMode ? '/?imageBatching=1&cameraPhases=1' : '/?imageBatching=1') +
+        (preserveDrawingBuffer === undefined
+          ? ''
+          : '&preserveDrawingBuffer=' + Number(preserveDrawingBuffer)),
     );
     await page.waitForFunction(() => window.workflowDemo?.snapshot().ready);
     await page.locator('#scale').selectOption(String(count));
@@ -83,6 +123,14 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
         .some((n) => n.id === 'selection' && n.visibility === 'visible'),
     );
     await page.evaluate(() => window.workflowBenchmark.collect(2, 0));
+    if (preserveDrawingBuffer !== undefined)
+      capture.drawingBufferContext = await page
+        .locator('#canvas')
+        .evaluate(readDrawingBufferContext);
+    if (compositionMode) {
+      composition = await installWorkflowComposition(page, compositionMode);
+      capture.composition = composition.metadata;
+    }
     expect(
       await page.evaluate((mode) => {
         try {
@@ -160,6 +208,7 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
       const round = {
         index,
         initial,
+        ...(composition ? { compositionBefore: await composition.read() } : {}),
         validationBefore,
         steps: [] as any[],
         validationAfter: undefined as unknown,
@@ -167,6 +216,8 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
       capture.rounds.push(round);
       let view = initial.demo.view;
       for (const deltaY of deltas) {
+        if (uploadMode)
+          await page.evaluate(() => (window as any).strokeUploadProbe.begin());
         const expected = zoomAt(
           view,
           view.zoom * Math.exp(-deltaY * 0.0025),
@@ -178,10 +229,26 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
             window.workflowBenchmark.armWheel(mode ? 'phases' : 'ordinary'),
           phaseMode,
         );
+        const dispatchedAt =
+          composition || preserveDrawingBuffer !== undefined
+            ? performance.now()
+            : undefined;
         await page.mouse.wheel(0, deltaY);
+        const acknowledgedAt = composition ? performance.now() : undefined;
         const row = await page.evaluate(() =>
           window.workflowBenchmark.wheelResult(),
         );
+        if (composition)
+          (row as any).compositionHost = {
+            dispatchedAt,
+            acknowledgedAt,
+            resultObservedAt: performance.now(),
+          };
+        if (preserveDrawingBuffer !== undefined)
+          (row as any).drawingBufferHost = {
+            dispatchedAt,
+            resultObservedAt: performance.now(),
+          };
         expect(row.input.isTrusted).toBe(true);
         expect(row.input.deltaMode).toBe(0);
         expect(row.input.deltaY).toBe(deltaY);
@@ -196,10 +263,16 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
         expect(row.inputToResultMs).toBeGreaterThanOrEqual(row.inputToFrameMs);
         expect(last.data.state.webglError).toBeUndefined();
         expect(last.data.native.drawcalls).toBeGreaterThan(0);
+        if (uploadMode)
+          (row as any).strokeUploads = await page.evaluate(() =>
+            (window as any).strokeUploadProbe.take(),
+          );
         round.steps.push(row);
         view = expected;
         save();
       }
+      if (composition)
+        (round as any).compositionAfter = await composition.read();
       round.validationAfter = await page.evaluate(() =>
         window.workflowBenchmark.checkInputErrors(),
       );
@@ -218,10 +291,23 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
         ),
       ),
     );
+    if (preserveDrawingBuffer !== undefined)
+      capture.drawingBufferContextAfter = await page
+        .locator('#canvas')
+        .evaluate(readDrawingBufferContext);
     expect(
       await page.evaluate(() => window.workflowBenchmark.replayDocument()),
     ).toEqual(originalDocument);
     capture.documentSame = true;
+    if (uploadMode)
+      capture.uploadProbeRestored = await page.evaluate(() =>
+        (window as any).strokeUploadProbe.dispose(),
+      );
+    if (composition) {
+      capture.composition!.after = await composition.restore();
+      expect(capture.composition!.after).toEqual(capture.composition!.before);
+      capture.composition!.restored = true;
+    }
     // Pending input must reject on real example teardown, without leaking listeners.
     expect(
       await page.evaluate(async (mode) => {
@@ -244,40 +330,49 @@ test('trusted Workflow wheel path preserves the document and GPU ownership', asy
     expect(errors).toEqual([]);
     capture.teardown = 'passed';
     save();
-    for (const round of capture.rounds) {
-      const frames = round.steps.flatMap((s) => s.frames);
-      const summary = (values: number[]) => ({
-        p50: percentile(values, 0.5),
-        p95: percentile(values, 0.95),
-        total: values.reduce((a, b) => a + b, 0),
-      });
-      console.log(
-        JSON.stringify({
-          mode: capture.mode,
-          ...(phaseMode ? { phaseSummary: sumCameraPhases(frames) } : {}),
-          round: round.index,
-          count,
-          events: round.steps.length,
-          frames: frames.length,
-          cpuMs: summary(frames.map((f) => f.elapsed)),
-          matchedCpuMs: summary(
-            round.steps.map((s) => s.frames.at(-1)!.elapsed),
-          ),
-          observationMs: summary(frames.map((f) => f.observationMs)),
-          inputToFrameMs: summary(round.steps.map((s) => s.inputToFrameMs)),
-          inputToResultMs: summary(round.steps.map((s) => s.inputToResultMs)),
-          drawcalls: frames.map((f) => f.data.native.drawcalls),
-          indices: frames.map((f) => f.data.native.indices),
-          arrayVertices: frames.map((f) => f.data.native.arrayVertices),
-          visibleCards: frames.map((f) => f.data.state.visible.cards),
-          visibleEdges: frames.map((f) => f.data.state.visible.edges),
-          bufferBytes: frames.map((f) => f.data.state.allocatedBufferBytes),
-          validationAfter: round.validationAfter,
-        }),
-      );
-    }
+    if (composition)
+      console.log(JSON.stringify(summarizeWorkflowComposition(capture)));
+    else
+      for (const round of capture.rounds) {
+        const frames = round.steps.flatMap((s) => s.frames);
+        const summary = (values: number[]) => ({
+          p50: percentile(values, 0.5),
+          p95: percentile(values, 0.95),
+          total: values.reduce((a, b) => a + b, 0),
+        });
+        console.log(
+          JSON.stringify({
+            mode: capture.mode,
+            ...(phaseMode ? { phaseSummary: sumCameraPhases(frames) } : {}),
+            round: round.index,
+            count,
+            events: round.steps.length,
+            frames: frames.length,
+            cpuMs: summary(frames.map((f) => f.elapsed)),
+            matchedCpuMs: summary(
+              round.steps.map((s) => s.frames.at(-1)!.elapsed),
+            ),
+            observationMs: summary(frames.map((f) => f.observationMs)),
+            inputToFrameMs: summary(round.steps.map((s) => s.inputToFrameMs)),
+            inputToResultMs: summary(round.steps.map((s) => s.inputToResultMs)),
+            drawcalls: frames.map((f) => f.data.native.drawcalls),
+            indices: frames.map((f) => f.data.native.indices),
+            arrayVertices: frames.map((f) => f.data.native.arrayVertices),
+            visibleCards: frames.map((f) => f.data.state.visible.cards),
+            visibleEdges: frames.map((f) => f.data.state.visible.edges),
+            bufferBytes: frames.map((f) => f.data.state.allocatedBufferBytes),
+            validationAfter: round.validationAfter,
+          }),
+        );
+      }
+    if (uploadMode)
+      console.log(JSON.stringify(summarizeStrokeUploads(capture)));
   } finally {
     await timeline?.abort();
+    if (composition && !capture.composition?.restored)
+      await composition.restore().catch(() => {});
+    // Retain unqualified experimental setup/cleanup records as well.
+    if (compositionMode) save();
     await page.close();
   }
 });

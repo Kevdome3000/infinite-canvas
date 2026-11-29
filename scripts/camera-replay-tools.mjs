@@ -1,3 +1,12 @@
+import {
+  qualifyDrawingBuffer,
+  sameDrawingBufferScope,
+  drawingBufferSummary,
+} from './drawing-buffer-tools.mjs';
+import {
+  sameStrokeTextureScope,
+  qualifyStrokeTexture,
+} from './stroke-texture-bench-tools.mjs';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 export function cameraTraceHash(workload, trace, viewport) {
@@ -18,6 +27,7 @@ export function replayStats(values) {
   };
 }
 function rows(capture) {
+  qualifyDrawingBuffer(capture);
   assert.equal(capture.schema, 1, 'Replay schema differs');
   assert(
     capture.mode === undefined,
@@ -52,8 +62,18 @@ function rows(capture) {
     cameraTraceHash(capture.workload, capture.trace, capture.viewport),
     'Trace hash differs',
   );
+  assert.equal(
+    capture.uploadProbeRestored,
+    undefined,
+    'Stroke upload diagnostics cannot qualify as ordinary timing',
+  );
   const out = new Map();
   for (const result of capture.results) {
+    assert.equal(
+      result.uploadProbeRestored,
+      undefined,
+      'Stroke upload diagnostics cannot qualify as ordinary timing',
+    );
     assert.equal(result.documentSame, true, 'Replay changed the document');
     assert.equal(result.teardown, 'passed', 'Teardown not qualified');
     for (const round of result.rounds) {
@@ -63,6 +83,11 @@ function rows(capture) {
         'Pose order differs',
       );
       for (const [i, step] of round.steps.entries()) {
+        assert.equal(
+          step.strokeUploads,
+          undefined,
+          'Stroke upload diagnostics cannot qualify as ordinary timing',
+        );
         const { id, ...view } = capture.trace[i];
         assert.deepEqual(step.requested, view, 'Requested camera differs');
         assert(step.frames.length > 0, 'Missing completed frame');
@@ -158,6 +183,7 @@ function rows(capture) {
     }
   }
   assert(out.size > 0, 'Missing replay results');
+  qualifyStrokeTexture(capture);
   return out;
 }
 export function summarizeReplay(capture) {
@@ -169,7 +195,21 @@ export function summarizeReplay(capture) {
     groups.get(group).push(row);
   }
   return [...groups].map(([key, values]) => ({
+    ...(capture.preserveDrawingBuffer === undefined
+      ? {}
+      : { preserveDrawingBuffer: capture.preserveDrawingBuffer }),
     key,
+    ...(capture.preserveDrawingBuffer === undefined
+      ? {}
+      : {
+          hostOperationToResultMs: replayStats(
+            values.map(
+              ({ step }) =>
+                step.drawingBufferHost.resultObservedAt -
+                step.drawingBufferHost.dispatchedAt,
+            ),
+          ),
+        }),
     steps: values.length,
     preparationFrames: values.reduce((n, r) => n + r.step.frames.length - 1, 0),
     visible: [
@@ -206,6 +246,8 @@ export function compareReplays(
   after,
   { requireNativeParity = false } = {},
 ) {
+  sameStrokeTextureScope(before, after);
+  sameDrawingBufferScope(before, after);
   for (const key of ['workload', 'traceHash', 'browser', 'node', 'viewport'])
     assert.deepEqual(before[key], after[key], `Capture ${key} differs`);
   const a = rows(before),
@@ -229,6 +271,18 @@ export function compareReplays(
       y.frame.data.surface,
       `Actual surface differs: ${key}`,
     );
+    if (before.preserveDrawingBuffer !== undefined) {
+      assert.deepEqual(
+        x.frame.data.native,
+        y.frame.data.native,
+        `Native work differs for drawing-buffer settings: ${key}`,
+      );
+      assert.deepEqual(
+        x.frame.data.resources,
+        y.frame.data.resources,
+        `Resource ownership differs for drawing-buffer settings: ${key}`,
+      );
+    }
     const fields = ['drawcalls', 'indices', 'arrayVertices'];
     if (fields.some((k) => x.frame.data.native[k] !== y.frame.data.native[k])) {
       if (requireNativeParity)
@@ -245,6 +299,14 @@ export function compareReplays(
     }
   }
   return {
+    ...(before.preserveDrawingBuffer === undefined
+      ? {}
+      : {
+          drawingBuffer: {
+            before: drawingBufferSummary(before),
+            after: drawingBufferSummary(after),
+          },
+        }),
     matchedSteps: a.size,
     before: summarizeReplay(before),
     after: summarizeReplay(after),

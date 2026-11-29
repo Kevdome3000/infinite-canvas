@@ -278,3 +278,17 @@ release, deployment or public-issue authority follows. Upstream benchmark
 measurements are reference claims, not fresh fork measurements. The consumer
 pin may advance locally only with exact ancestry and its own superseding ADR;
 a consumer depending on this unpublished commit must remain unpublished.
+
+## November 29 Canvas upstream reconciliation
+
+The upstream merge is based on the published Canvas sync checkpoint
+`8a6baa54` and includes upstream `94161a13`. Keep the existing Core and
+lesson retirement: do not restore the three modified Core sources or enable
+Core-only unit tests and deployments. Keep the supported ECS cases in the
+drawing buffer, wheel, stroke batching and camera replay matrices. The GPU
+readiness fixture imports only ECS; the supported browser checks cover a
+healthy peer, per-canvas and shared context failure, and actual pixels.
+
+The ECS readiness promise is opt-in. It does not replace the consumer
+rendered-frame check. Benchmark measurements carried in upstream docs are
+upstream evidence, not a local performance claim.
