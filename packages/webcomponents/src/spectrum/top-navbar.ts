@@ -15,6 +15,7 @@ import {
 import { apiContext, appStateContext, nodesContext } from '../context';
 import { ExtendedAPI } from '../API';
 import { openFigmaDocument, openIcDocument } from '../utils';
+import { downloadBlob } from '../utils/download-blob';
 import { executeCopy, executeCut, executePaste } from './context-menu';
 import { updateThemePreference } from './theme-preference';
 
@@ -59,8 +60,18 @@ export class TopNavbar extends LitElement {
   @state()
   private nodes: SerializedNode[];
 
+  private apiValue: ExtendedAPI;
+
   @consume({ context: apiContext, subscribe: true })
-  api: ExtendedAPI;
+  get api() {
+    return this.apiValue;
+  }
+  set api(value: ExtendedAPI) {
+    if (this.apiValue === value) return;
+    this.releaseBinding();
+    this.apiValue = value;
+    this.requestUpdate();
+  }
 
   @state()
   private isClipboardEmpty = true;
@@ -68,20 +79,71 @@ export class TopNavbar extends LitElement {
   @query('sp-action-menu', true)
   private actionMenu: LitElement;
 
-  private binded = false;
+  private boundApi: ExtendedAPI;
+  private binding?: AbortController;
+  private disposeBinding?: () => void;
 
   protected firstUpdated(_changedProperties: PropertyValues): void {
     this.actionMenu?.addEventListener('sp-opened', this.handleOpen);
   }
 
+  connectedCallback() {
+    super.connectedCallback();
+    this.requestUpdate();
+  }
+
+  protected updated() {
+    this.bindCanvas();
+  }
+
   disconnectedCallback() {
     super.disconnectedCallback();
-    document.removeEventListener('keydown', this.handleKeyDown);
+    this.releaseBinding();
+  }
+
+  private releaseBinding() {
+    this.disposeBinding?.();
+    this.disposeBinding = undefined;
+    this.boundApi = undefined;
+    this.binding = undefined;
+  }
+
+  private bindCanvas() {
+    if (!this.isConnected || this.boundApi === this.api) return;
+    this.releaseBinding();
+    const api = this.api;
+    if (!api?.element) return;
+    this.boundApi = api;
+    const element = api.element;
+    // Reconnecting to the same API must not revive an old file operation.
+    const binding = new AbortController();
+    this.binding = binding;
+    this.disposeBinding = api.onDestroy(() => {
+      binding.abort();
+      if (this.binding === binding) this.binding = undefined;
+      element.removeEventListener('keydown', this.handleKeyDown);
+    });
+    if (this.binding === binding)
+      element.addEventListener('keydown', this.handleKeyDown);
+  }
+
+  private isCurrentBinding(api: ExtendedAPI, binding: AbortController) {
+    return (
+      this.isConnected &&
+      this.api === api &&
+      this.binding === binding &&
+      !binding.signal.aborted
+    );
   }
 
   private handleKeyDown = (e: KeyboardEvent) => {
     // Canvas is focused
-    if (!this.api || document.activeElement !== this.api.element) {
+    if (
+      !this.isConnected ||
+      !this.api ||
+      this.api !== this.boundApi ||
+      document.activeElement !== this.api.element
+    ) {
       return;
     }
 
@@ -113,30 +175,26 @@ export class TopNavbar extends LitElement {
    * "Infinite Canvas Import" plugin (see `@infinite-canvas-tutorial/figma`).
    */
   private async handleExportFigma() {
+    const api = this.api;
+    const binding = this.binding;
+    if (!binding || !this.isCurrentBinding(api, binding)) return;
     try {
       // Dynamic import keeps the figma plugin out of the core bundle and
       // mirrors the mermaid integration (avoids stale build artifacts).
       const { serializedNodesToFigmaScene } = await import(
         '@infinite-canvas-tutorial/figma'
       );
-      const doc = this.api.exportIcDocument(window.location.origin);
+      if (!this.isCurrentBinding(api, binding)) return;
+      const doc = api.exportIcDocument(window.location.origin);
       const scene = serializedNodesToFigmaScene(doc.elements, doc.source);
       const json = JSON.stringify(scene, null, 2);
       const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      try {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'my-scene.figma.json';
-        a.rel = 'noopener';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      const a = document.createElement('a');
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      downloadBlob(a, blob, 'my-scene.figma.json');
     } catch (e) {
-      console.warn(e);
+      if (this.isCurrentBinding(api, binding)) console.warn(e);
     }
   }
 
@@ -149,29 +207,38 @@ export class TopNavbar extends LitElement {
     if (format !== 'ic') {
       return;
     }
+    const api = this.api;
+    const binding = this.binding;
+    if (!binding || !this.isCurrentBinding(api, binding)) return;
     try {
       const { contents } = await openIcDocument();
-      this.api.importIcDocument(contents);
+      if (!this.isCurrentBinding(api, binding)) return;
+      await api.importIcDocument(contents, { signal: binding.signal });
     } catch (e) {
       // The user canceled the file picker or selected an invalid document.
-      console.warn(e);
+      if (this.isCurrentBinding(api, binding)) console.warn(e);
     }
   }
 
   /** Import a local Figma `.fig` file and apply it as an `.ic` scene. */
   private async handleImportFigma() {
+    const api = this.api;
+    const binding = this.binding;
+    if (!binding || !this.isCurrentBinding(api, binding)) return;
     try {
       const { contents } = await openFigmaDocument();
+      if (!this.isCurrentBinding(api, binding)) return;
       const { parseFigFileToSerializedNodes } = await import(
         '@infinite-canvas-tutorial/figma'
       );
+      if (!this.isCurrentBinding(api, binding)) return;
       const doc = parseFigFileToSerializedNodes(contents, {
         source: 'https://www.figma.com',
       });
-      this.api.importIcDocument(doc);
+      await api.importIcDocument(doc, { signal: binding.signal });
     } catch (e) {
       // The user canceled the file picker or selected an invalid document.
-      console.warn(e);
+      if (this.isCurrentBinding(api, binding)) console.warn(e);
     }
   }
 
@@ -260,12 +327,6 @@ export class TopNavbar extends LitElement {
   }
 
   render() {
-    // FIXME: wait for the element to be ready.
-    if (this.api?.element && !this.binded) {
-      this.api.element.addEventListener('keydown', this.handleKeyDown);
-      this.binded = true;
-    }
-
     const isSelectedEmpty = this.appState.layersSelected.length === 0;
 
     return when(

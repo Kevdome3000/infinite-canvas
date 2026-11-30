@@ -6,6 +6,7 @@ import {
 } from '@infinite-canvas-tutorial/ecs';
 import { ExtendedAPI } from '../API';
 import { Event } from '../event';
+import { downloadBlob } from '../utils/download-blob';
 
 const downloadedFilename = 'infinite-canvas-screenshot';
 
@@ -80,10 +81,8 @@ export class DownloadScreenshot extends System {
       if ((navigator as any).msSaveBlob) {
         (navigator as any).msSaveBlob(blobObj, fileName);
       } else {
-        link.addEventListener('click', () => {
-          link.download = fileName;
-          link.href = window.URL.createObjectURL(blobObj);
-        });
+        downloadBlob(link, blobObj, fileName);
+        return;
       }
     }
 

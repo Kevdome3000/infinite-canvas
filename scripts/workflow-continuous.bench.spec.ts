@@ -1,3 +1,13 @@
+import {
+  graphicsProfileMode,
+  readHardwareGraphics,
+  assertHardwareGraphics,
+} from './graphics-profile-tools.mjs';
+import {
+  installAuxiliaryPaint,
+  type AuxiliaryPaintSnapshot,
+} from '../__tests__/browser/fixtures/auxiliary-paint';
+import { auxiliaryPaintMode } from './workflow-auxiliary-tools.mjs';
 import { drawingBufferMode } from './drawing-buffer-tools.mjs';
 import { readDrawingBufferContext } from '../__tests__/browser/fixtures/drawing-buffer';
 import { startCameraTimeline } from './camera-timeline';
@@ -11,13 +21,19 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { installProbes } from '../__tests__/browser/fixtures/probes';
-import { summarizeWorkflowContinuous } from './workflow-continuous-tools.mjs';
+import {
+  summarizeWorkflowContinuous,
+  summarizeWorkflowAuxiliaryPaint,
+} from './workflow-continuous-tools.mjs';
 import type {} from '../examples/workflow-canvas/benchmark-entry';
 
+type HardwareGraphics = Awaited<ReturnType<typeof readHardwareGraphics>>;
 test('continuous trusted wheel stream reaches the final Workflow camera without per-input frame waits', async ({
   browser,
 }) => {
   const preserveDrawingBuffer = drawingBufferMode();
+  const graphicsProfile = graphicsProfileMode();
+  const auxiliaryCondition = auxiliaryPaintMode();
   const timelineMode = continuousTimelineMode();
   if (timelineMode && browser.browserType().name() !== 'chromium')
     throw new Error('Continuous timeline requires Chromium CDP');
@@ -30,14 +46,40 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
     execFileSync('git', args, { encoding: 'utf8' }).trim();
   const capture = {
     schema: 1,
+    ...(graphicsProfile ? { graphicsProfile } : {}),
     preserveDrawingBuffer,
+    hardwareGraphics: graphicsProfile
+      ? {
+          before: undefined as HardwareGraphics | undefined,
+          after: undefined as HardwareGraphics | undefined,
+        }
+      : undefined,
     drawingBufferContext: undefined as
       | ReturnType<typeof readDrawingBufferContext>
       | undefined,
     drawingBufferContextAfter: undefined as
       | ReturnType<typeof readDrawingBufferContext>
       | undefined,
-    mode: timelineMode ? 'continuous-input-timeline' : 'continuous-input',
+    mode: auxiliaryCondition
+      ? 'continuous-input-auxiliary-paint'
+      : timelineMode
+      ? 'continuous-input-timeline'
+      : 'continuous-input',
+    ...(auxiliaryCondition
+      ? {
+          auxiliaryPaint: {
+            condition: auxiliaryCondition,
+            graphicsBefore: undefined as
+              | ReturnType<typeof readDrawingBufferContext>
+              | undefined,
+            graphicsAfter: undefined as
+              | ReturnType<typeof readDrawingBufferContext>
+              | undefined,
+            initial: undefined as AuxiliaryPaintSnapshot | undefined,
+            final: undefined as AuxiliaryPaintSnapshot | undefined,
+          },
+        }
+      : {}),
     ...(timelineMode
       ? {
           timeline: {
@@ -70,7 +112,14 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
   mkdirSync(directory, { recursive: true });
   const save = () =>
     writeFileSync(
-      join(directory, 'workflow-continuous.json'),
+      join(
+        directory,
+        graphicsProfile
+          ? 'workflow-continuous-hardware.json'
+          : auxiliaryCondition
+          ? 'workflow-auxiliary-paint.json'
+          : 'workflow-continuous.json',
+      ),
       JSON.stringify(capture, null, 2) + '\n',
     );
   const page = await browser.newPage({
@@ -105,6 +154,13 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
         .some((n) => n.id === 'selection' && n.visibility === 'visible'),
     );
     await page.evaluate(() => window.workflowBenchmark.collect(2, 0));
+    if (graphicsProfile) {
+      capture.hardwareGraphics!.before = await readHardwareGraphics(
+        browser,
+        () => page.locator('#canvas').evaluate(readDrawingBufferContext),
+      );
+      assertHardwareGraphics(capture.hardwareGraphics!.before);
+    }
     if (preserveDrawingBuffer !== undefined)
       capture.drawingBufferContext = await page
         .locator('#canvas')
@@ -124,6 +180,15 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
       ).errors,
     ).toEqual(['Trusted input required']);
     await page.evaluate(() => window.workflowBenchmark.cancelContinuousWheel());
+    if (auxiliaryCondition) {
+      capture.auxiliaryPaint!.graphicsBefore = await page
+        .locator('#canvas')
+        .evaluate(readDrawingBufferContext);
+      capture.auxiliaryPaint!.initial = await page.evaluate(
+        installAuxiliaryPaint,
+        auxiliaryCondition,
+      );
+    }
     const documentBefore = await page.evaluate(() =>
       window.workflowBenchmark.replayDocument(),
     );
@@ -150,6 +215,9 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
           window.workflowBenchmark.checkInputErrors(),
         );
         expect(before.errors).toEqual([]);
+        const auxiliaryBefore = auxiliaryCondition
+          ? await page.evaluate(() => window.auxiliaryPaint!.snapshot())
+          : undefined;
         const initial = await page.evaluate(
           (label) => window.workflowBenchmark.startContinuousWheel(label),
           `${round}-${direction}`,
@@ -175,6 +243,12 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
           }[],
           stream: undefined as any,
           validationBefore: before,
+          ...(auxiliaryCondition
+            ? {
+                auxiliaryBefore,
+                auxiliaryAfter: undefined as AuxiliaryPaintSnapshot | undefined,
+              }
+            : {}),
           validationAfter: undefined as any,
         };
         capture.gestures.push(gesture);
@@ -222,6 +296,10 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
             0,
           ),
         ).toBe(commandCount * deltaY);
+        if (auxiliaryCondition)
+          gesture.auxiliaryAfter = await page.evaluate(() =>
+            window.auxiliaryPaint!.snapshot(),
+          );
         gesture.validationAfter = await page.evaluate(() =>
           window.workflowBenchmark.checkInputErrors(),
         );
@@ -233,10 +311,26 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
       await timeline.stop(continuousTimelineWindows(capture));
       capture.timeline!.stopped = true;
     }
+    if (graphicsProfile) {
+      capture.hardwareGraphics!.after = await readHardwareGraphics(
+        browser,
+        () => page.locator('#canvas').evaluate(readDrawingBufferContext),
+      );
+      assertHardwareGraphics(capture.hardwareGraphics!.after);
+    }
     if (preserveDrawingBuffer !== undefined)
       capture.drawingBufferContextAfter = await page
         .locator('#canvas')
         .evaluate(readDrawingBufferContext);
+    if (auxiliaryCondition) {
+      capture.auxiliaryPaint!.graphicsAfter = await page
+        .locator('#canvas')
+        .evaluate(readDrawingBufferContext);
+      capture.auxiliaryPaint!.final = await page.evaluate(() =>
+        window.auxiliaryPaint!.dispose(),
+      );
+      expect(await page.evaluate(() => window.auxiliaryPaint)).toBeUndefined();
+    }
     expect(
       await page.evaluate(() => window.workflowBenchmark.replayDocument()),
     ).toEqual(documentBefore);
@@ -289,10 +383,30 @@ test('continuous trusted wheel stream reaches the final Workflow camera without 
           })),
         }),
       );
-    } else console.log(JSON.stringify(summarizeWorkflowContinuous(capture)));
+    } else
+      console.log(
+        JSON.stringify(
+          auxiliaryCondition
+            ? summarizeWorkflowAuxiliaryPaint(capture)
+            : summarizeWorkflowContinuous(capture),
+        ),
+      );
   } finally {
-    await timeline?.abort();
-    save();
-    await page.close();
+    try {
+      if (auxiliaryCondition && !capture.auxiliaryPaint?.final)
+        capture.auxiliaryPaint!.final = await page.evaluate(() =>
+          window.auxiliaryPaint?.dispose(),
+        );
+    } finally {
+      try {
+        await timeline?.abort();
+      } finally {
+        try {
+          save();
+        } finally {
+          await page.close();
+        }
+      }
+    }
   }
 });

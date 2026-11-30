@@ -26,6 +26,7 @@ export default defineConfig({
       },
     }),
   ],
+  esbuild: { jsx: 'automatic' },
   optimizeDeps: {
     // Match the active browser fixture graph. Playwright's retired-suite
     // exclusions do not constrain Vite's default scan of every HTML entry.
@@ -59,6 +60,8 @@ export default defineConfig({
       ...Object.fromEntries(
         [
           ['lottie', 'plugin-lottie/src/index.ts'],
+          ['react', 'react/src/index.ts'],
+          ['webcomponents/events', 'webcomponents/src/event.ts'],
           ['webcomponents/spectrum', 'webcomponents/src/spectrum/index.ts'],
           ['webcomponents', 'webcomponents/src/index.ts'],
           ['eraser/spectrum', 'plugin-eraser/src/spectrum/index.ts'],

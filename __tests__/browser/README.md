@@ -444,3 +444,148 @@ arc-length assertions are retained in `ecs/curve-arclength.spec.ts`. Core-only H
 also excluded from Vite dependency discovery; this is a retirement boundary, not
 a passed Core check. Upstream benchmark result documents remain historical
 references and do not certify the current fork or native WebKit.
+
+## Workflow stress interaction
+
+`workflow-interaction.spec.ts` loads the shipped example with 2400 nodes and edges, then checks trusted navigation, dragging with rendered curve endpoints, per-node prompt settings, complete JSON download contents, replacement by a 24-node graph and strict GPU teardown. It runs in Chromium and WebKit at DPR 1 and a 1500 × 980 viewport, with no benchmark hooks or FPS/latency thresholds. See [acceptance scope and Core/ECS coverage](../../docs/workflow-interaction-acceptance.md).
+
+The Workflow interaction file also cancels both growth and shrinkage after a real partial scene commit. It requires positive GPU/Blob URL/RAF ownership before cancellation, complete release after pagehide, stable engine frame count and no late target-graph publication. These are lifecycle correctness checks, not performance measurements.
+
+The same Workflow file checks JSON download activation failures and retirement during/after activation. Native URL and timer probes require immediate cleanup, no late success/error toast after retirement, a working editor and complete retry after a live failure, and no new download when a retired button is clicked. A microtask checkpoint observes positive URL/cleanup/toast ownership before cancellation. These cases complement the ECS screenshot-download contract below.
+
+## Screenshot download ownership
+
+`screenshot-download.spec.ts` checks the production ECS WebComponents download
+consumer in a real Becsy World with a browser-encoded PNG and a fixed SVG payload.
+Downloaded bytes and filenames must match the source, and ECS still emits its
+event with `download: false` without allocating a Blob URL. The retired Core
+renderer is not used; rendering and export fidelity have separate ECS coverage.
+
+Repeated raster downloads must revoke every native URL after the browser has
+had time to acquire the file. A synchronous activation failure and `pagehide`
+during activation must release immediately, once, including cancellation of the
+pending cleanup timer. A later download and the legacy MouseEvent fallback must
+still work. Probes delegate native URL creation/revocation; only the activation
+failure/exit cases replace the anchor's click method and restore its exact
+property descriptor. Chromium and WebKit run the same cases; these are download
+transport/lifecycle checks, not throughput or physical Safari certification.
+
+## Binary export download ownership
+
+`binary-download.spec.ts` exercises `.ic` document download, synchronous and
+asynchronous GLB API export, and the real WebComponents animation-output consumer.
+The ECS fixture renders a small extruded scene with the production plugins and
+exports its actual document/mesh data. Animation uses a real two-frame GIF from
+the existing codec in a minimal Becsy World. Binary bytes, filenames, scene data,
+legacy click fallback, the animation fallback filename and download-disabled
+return values/events must remain intact.
+
+Native URL and function-timer probes verify activation failure, cancellation
+through `pagehide` during activation, and a microtask checkpoint after native
+activation with a live URL and cleanup timer. Cleanup removes temporary anchors,
+revokes exactly once, cancels the timer and permits a later download in the same
+document. A URL-allocation failure also removes `.ic`'s already-attached anchor.
+The fixture terminates its ECS owner explicitly after these transport checks;
+`pagehide` here targets download ownership, while Workflow's separate suite
+checks application retirement. Synchronous transport errors continue to propagate.
+
+ECS and WebComponents each keep a package-private helper; no new public API or
+cross-package private import is required. Core's existing image exporter already
+meets the matching ownership contract. The ECS PNG/SVG suite runs
+alongside these cases. Real file transfer is checked through download streams in
+Chromium and WebKit; GIF/WebM encoding, 3D rendering accuracy and document
+validation retain their existing dedicated suites. These are resource and data
+checks, without a new hardware/FPS claim.
+
+## UI export download ownership
+
+`ui-download.spec.ts` mounts the production React `InfiniteCanvas`, its
+`DocumentControls` documentation consumer, and Spectrum navbar. It triggers the
+rendered document button or the Figma submenu's actual `change` listener. The
+fixture uses native Blob URLs and download streams, with one-shot factory, href
+setter and click faults that restore the exact original methods/descriptors.
+Each failure must remove temporary anchors and release any allocated URL; two
+subsequent downloads must retain their exact filename, complete JSON bytes and
+unchanged source scene. React reports failures through its alert; Spectrum keeps
+its existing warning behavior. The Figma converter is unchanged.
+
+The source harness resolves the React adapter and its lightweight events entry
+from source, so these cases need no built workspace artifacts. Chromium and
+WebKit run the same six cases. The ECS PNG/SVG suite covers the common
+resource contract; Core's existing image exporter already creates its anchor
+before allocating the URL and protects activation/property failures. These UI
+checks make no new frame-rate or performance claim.
+
+## Spectrum navbar shortcut ownership
+
+`navbar-lifecycle.spec.ts` mounts two production Spectrum/React canvases in one
+ECS world and sends native Meta+Z / Meta+Shift+Z. Removing a navbar, including a
+queued Lit update after removal, must immediately stop its shortcut. Reconnecting
+the same element repeatedly must restore exactly one undo/redo handler; an edit
+barrier checks that each key applies one history step in the focused canvas.
+
+A small HTMLElement uses Lit's real `ContextProvider` to replace only the navbar's
+API context, without changing either canvas's own API or document. The old host
+must release immediately, the new host must gain one listener after the component
+update, and switching back must retain both histories. API destruction and a
+subsequent navbar reconnect must never rebind a retired owner. Native listener
+probes delegate add/remove calls and observe the navbar's one-listener delta over
+the two unchanged React delegation listeners per host; unmount returns to that
+framework baseline. The source scene, keyboard events and APIs are not mocked.
+
+Chromium and WebKit run the same cases. The recent UI download suite protects the
+same navbar's Figma export, while ECS wheel-burst tests cover unchanged
+input/navigation behavior. Core has no Spectrum history navbar; its native input
+subscriptions remain owned by its existing DOMEventListener destroy hook. This
+is UI ownership and history correctness, with no renderer or performance change.
+
+## Pending Figma export ownership
+
+`navbar-export-lifetime.spec.ts` holds the genuine Figma entry module's HTTP
+response while the rendered navbar awaits its dynamic import. It retires the
+owner through detach, reconnect, API replacement, an API round trip, destruction
+or full unmount, then joins the same native module promise. The old request must
+allocate no JSON Blob URL or anchor and trigger no download. Reconnecting to the
+same API cannot revive it. Native imports still finish; the guard invalidates
+their UI continuation rather than canceling browser module loading.
+
+Surviving controls then download twice through the actual converter and native
+file stream. Complete JSON bytes, filename, URL release, both documents and their
+history availability must match the intended owner. Two HTTP-failure cases keep
+live warnings and discard late warnings for retired controls; native undo in the
+other canvas still works. Probes delegate native URL creation and revocation;
+conversion and scene/history APIs are not mocked.
+
+Chromium and WebKit run the same eight cases alongside the keyboard and UI
+export regressions. The ECS PNG/SVG suite checks their common download
+contract. Core has no Figma navbar or equivalent lazy converter entry; neither
+renderer nor its export precision changes. These are lifecycle/data checks,
+without new frame-time or speedup claims.
+
+## Native file import ownership
+
+Document imports share the existing image picker fallback: when the File System
+Access API is unavailable, a native input click opens the chooser. This avoids
+WebKit’s exposed but ineffective `showPicker()` implementation. Tests drive the
+rendered menu listener from a trusted native button click.
+
+`navbar-import-lifetime.spec.ts` uses real native file inputs through the supported
+native-input fallback. Delegated FileReader/File.arrayBuffer probes retain
+only completion notifications, leaving original bytes and parsers intact. Both
+`.ic` JSON and the existing `Untitled (2).fig` binary fixture cover detach,
+reconnect, API replacement/round trip, API destruction, unmount and retirement
+immediately after the real public import method enqueues its edit.
+
+Retired reads must never call another API. An already-enqueued, unexecuted import
+must resolve false after cancellation and leave surviving documents, history
+availability and collaboration stamps unchanged. Each live retry must import into
+the intended canvas, preserve its peer, and undo/redo one transaction. History
+content comparisons retain every data field while accounting for version stamps
+and the equivalent absent/false deletion default; cancellation snapshots are exact.
+
+The navbar's binding AbortController supplies the existing ECS import queue signal.
+It does not close an OS file picker or stop native reads/module loading; stale
+continuations are ignored and queued edits are canceled before execution. Existing
+API guarantees do not provide rollback once an edit is executing. Core has no
+corresponding file-picker navbar; ECS PNG/SVG resource checks remain
+part of validation. No renderer, parser or export precision changes are involved.
