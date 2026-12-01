@@ -57,13 +57,27 @@ function summarize(samples: FramePhases[], cpu: number[]) {
 test('Core/ECS edit phases with unprofiled controls and restored methods', async ({
   browser,
 }) => {
-  test.setTimeout(300000);
+  // Four backend/batching pairs include control, profiling and teardown on SwiftShader.
+  test.setTimeout(900000);
   const destination =
     process.env.EDIT_PHASES_BENCH_OUTPUT ??
     '.test-results/edit-phases-benchmark.json';
   const git = (...args: string[]) =>
     execFileSync('git', args, { encoding: 'utf8' }).trim();
+  const commitFlag = process.env.BENCH_COMMIT_PHASES;
+  if (commitFlag !== undefined && !['0', '1'].includes(commitFlag))
+    throw new Error('Use 0 or 1 for BENCH_COMMIT_PHASES');
+  const snapshotFlag = process.env.BENCH_SNAPSHOT_PHASES;
+  if (snapshotFlag !== undefined && !['0', '1'].includes(snapshotFlag))
+    throw new Error('Use 0 or 1 for BENCH_SNAPSHOT_PHASES');
+  const phaseDetail: 'snapshot' | 'commit' | 'standard' =
+    snapshotFlag === '1'
+      ? 'snapshot'
+      : commitFlag === '1'
+      ? 'commit'
+      : 'standard';
   const provenance = {
+    phaseDetail,
     head: git('rev-parse', 'HEAD'),
     tree: git('rev-parse', 'HEAD^{tree}'),
     dirty: !!git('status', '--porcelain'),
@@ -98,8 +112,9 @@ test('Core/ECS edit phases with unprofiled controls and restored methods', async
           window.mixedRenderer.measure('edit', 30, 15),
         );
         expect(control.phaseSamples).toEqual([]);
-        const coverage = await page.evaluate(() =>
-          window.mixedRenderer.profile(true),
+        const coverage = await page.evaluate(
+          (detail) => window.mixedRenderer.profile(true, detail),
+          phaseDetail,
         );
         const profiled = await page.evaluate(() =>
           window.mixedRenderer.measure('edit', 30, 15),

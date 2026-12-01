@@ -30,6 +30,23 @@ export interface Graph {
   width: number;
   height: number;
 }
+/** Rebuild on topology replacement; node references keep live UI positions. */
+export function indexGraph(graph: Graph) {
+  const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const edgesByNode = new Map<string, Edge[]>();
+  const attach = (id: string, edge: Edge) => {
+    let edges = edgesByNode.get(id);
+    if (!edges) edgesByNode.set(id, (edges = []));
+    edges.push(edge);
+  };
+  for (const edge of graph.edges) {
+    attach(edge.from, edge);
+    // The old OR filter emits a self-loop once, preserving input edge order.
+    if (edge.to !== edge.from) attach(edge.to, edge);
+  }
+  return { nodesById, edgesByNode };
+}
+
 export const titles: Record<NodeKind, string> = {
   prompt: 'Creative direction',
   reference: 'Visual reference',
@@ -39,12 +56,12 @@ export const titles: Record<NodeKind, string> = {
   output: 'The final cut',
 };
 export const accents: Record<NodeKind, string> = {
-  prompt: '#c7b2f4',
-  reference: '#e0ba8b',
-  image: '#bded8d',
-  motion: '#a9caff',
-  grade: '#f2b6cb',
-  output: '#bded8d',
+  prompt: '#c4b5fd',
+  reference: '#e4be97',
+  image: '#a2d5c4',
+  motion: '#adc6f1',
+  grade: '#e2adc4',
+  output: '#d8c5a4',
 };
 const layout: [NodeKind, number, number, number, number][] = [
   ['prompt', 0, 150, 252, 242],

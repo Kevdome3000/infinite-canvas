@@ -1,6 +1,6 @@
 import { localized, msg, str } from '@lit/localize';
 import { css, LitElement } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement } from 'lit/decorators.js';
 import { when } from 'lit/directives/when.js';
 import { consume } from '@lit/context';
 import {
@@ -22,7 +22,11 @@ import {
   type SerializedNode,
 } from '@infinite-canvas-tutorial/ecs';
 import { html, render } from '@spectrum-web-components/base';
-import { VirtualTrigger, openOverlay } from '@spectrum-web-components/overlay';
+import {
+  VirtualTrigger,
+  openOverlay,
+  type Overlay,
+} from '@spectrum-web-components/overlay';
 import { v4 as uuidv4 } from 'uuid';
 import { apiContext, appStateContext } from '../context';
 import { ExtendedAPI } from '../API';
@@ -46,33 +50,36 @@ export function executeCopy(
   appState: AppState,
   event?: ClipboardEvent,
 ) {
+  const nodes = appState.layersSelected
+    .map((selectedId) => {
+      const node = api.getNodeById(selectedId);
+      if (node) {
+        return [node, ...api.getChildrenRecursively(node)];
+      }
+      return [];
+    })
+    .flat();
 
-  const nodes = appState.layersSelected.map((selectedId) => {
-    const node = api.getNodeById(selectedId);
-    if (node) {
-      return [node, ...api.getChildrenRecursively(node)];
-    }
-    return [];
-  }).flat();
-
-  api.copyToClipboard(
-    nodes,
-    event,
-  );
+  api.copyToClipboard(nodes, event);
 }
 
+/** Cancel pending deletion with its owner; clipboard writes cannot be undone. */
 export async function executeCut(
   api: ExtendedAPI,
   appState: AppState,
   event?: ClipboardEvent,
+  signal?: AbortSignal,
 ) {
+  if (signal?.aborted) return false;
   const ids = [...new Set(appState.layersSelected)].filter((id) => {
     const node = api.getNodeById(id);
     return node && !node.isDeleted && !node.locked && api.getEntity(node);
   });
   if (!ids.length) return false;
   const controller = new AbortController();
-  const dispose = api.onDestroy(() => controller.abort());
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const dispose = api.onDestroy(cancel);
   try {
     const snapshot = JSON.stringify(layerSubtree(api, ids));
     // ClipboardEvent data is writable only during dispatch. Populate it before
@@ -84,25 +91,32 @@ export async function executeCut(
     }
     if (!copied) await api.copyToClipboard(JSON.parse(snapshot));
     if (controller.signal.aborted) return false;
-    return await editLayerStructure(api, (editor) => {
-      // Do not delete newer edits or newly added descendants after a slow copy.
-      if (
-        controller.signal.aborted ||
-        JSON.stringify(layerSubtree(editor, ids)) !== snapshot
-      )
-        return;
-      return () => editor.deleteNodesById(ids);
-    });
+    return await editLayerStructure(
+      api,
+      (editor) => {
+        // Do not delete newer edits or newly added descendants after a slow copy.
+        if (
+          controller.signal.aborted ||
+          JSON.stringify(layerSubtree(editor, ids)) !== snapshot
+        )
+          return;
+        return () => editor.deleteNodesById(ids);
+      },
+      controller.signal,
+    );
   } catch (error) {
     if (!controller.signal.aborted) console.error(error);
     return false;
   } finally {
+    signal?.removeEventListener('abort', cancel);
     dispose();
   }
 }
 
 function getMaxZIndex(api: ExtendedAPI) {
-  return api.getNodes().reduce((max, node) => Math.max(max, node.zIndex ?? 0), 0);
+  return api
+    .getNodes()
+    .reduce((max, node) => Math.max(max, node.zIndex ?? 0), 0);
 }
 
 function createSVG(
@@ -110,6 +124,7 @@ function createSVG(
   appState: AppState,
   svg: string,
   position?: { x: number; y: number },
+  signal?: AbortSignal,
 ) {
   // TODO: Extract semantic groups inside comments
   const doc = DOMAdapter.get()
@@ -138,7 +153,7 @@ function createSVG(
     node.locked = true;
   });
 
-  return updateAndSelectNodes(api, appState, [root, ...nodes]);
+  return updateAndSelectNodes(api, appState, [root, ...nodes], { signal });
 }
 
 function createText(
@@ -146,20 +161,26 @@ function createText(
   appState: AppState,
   text: string,
   position?: { x: number; y: number },
+  signal?: AbortSignal,
 ) {
-  return updateAndSelectNodes(api, appState, [
-    {
-      id: uuidv4(),
-      type: 'text',
-      anchorX: position?.x ?? 0,
-      anchorY: position?.y ?? 0,
-      content: text,
-      fontSize: 16,
-      fontFamily: 'system-ui',
-      fills: [{ type: 'solid', value: 'black', opacity: 1 }],
-      zIndex: getMaxZIndex(api) + 1,
-    },
-  ]);
+  return updateAndSelectNodes(
+    api,
+    appState,
+    [
+      {
+        id: uuidv4(),
+        type: 'text',
+        anchorX: position?.x ?? 0,
+        anchorY: position?.y ?? 0,
+        content: text,
+        fontSize: 16,
+        fontFamily: 'system-ui',
+        fills: [{ type: 'solid', value: 'black', opacity: 1 }],
+        zIndex: getMaxZIndex(api) + 1,
+      },
+    ],
+    { signal },
+  );
 }
 
 function createHTML(
@@ -167,39 +188,73 @@ function createHTML(
   appState: AppState,
   html: string,
   position?: { x: number; y: number },
+  signal?: AbortSignal,
 ) {
   const { width, height } = measureHTML(html);
 
-  return updateAndSelectNodes(api, appState, [
-    {
-      id: uuidv4(),
-      type: 'html',
-      x: position?.x ?? 0,
-      y: position?.y ?? 0,
-      width,
-      height,
-      html,
-      zIndex: getMaxZIndex(api) + 1,
-    },
-  ]);
+  return updateAndSelectNodes(
+    api,
+    appState,
+    [
+      {
+        id: uuidv4(),
+        type: 'html',
+        x: position?.x ?? 0,
+        y: position?.y ?? 0,
+        width,
+        height,
+        html,
+        zIndex: getMaxZIndex(api) + 1,
+      },
+    ],
+    { signal },
+  );
 }
 
+/** Await preparation and commit once; a retired owner cancels unexecuted work. */
 export async function executePaste(
   api: ExtendedAPI,
   appState: AppState,
   event?: ClipboardEvent,
   position?: { x: number; y: number },
+  signal?: AbortSignal,
 ) {
   // FIXME: Paste text inside a textfield
-  if (!document.hasFocus()) {
-    return;
+  if (!document.hasFocus() || signal?.aborted) return;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const dispose = api.onDestroy(cancel);
+  try {
+    if (!controller.signal.aborted)
+      await pasteFromClipboard(
+        api,
+        appState,
+        event,
+        position,
+        controller.signal,
+      );
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    dispose();
   }
+}
 
+async function pasteFromClipboard(
+  api: ExtendedAPI,
+  appState: AppState,
+  event: ClipboardEvent | undefined,
+  position: { x: number; y: number } | undefined,
+  signal: AbortSignal,
+) {
   if (!event) {
     let types;
     try {
       types = await readSystemClipboard();
-    } catch (error: any) { }
+    } catch (error: any) {}
+    if (signal.aborted) return;
     event = createPasteEvent({ types });
   }
 
@@ -213,10 +268,11 @@ export async function executePaste(
   // (something something security)
   const file = event?.clipboardData?.files[0];
   const data = await parseClipboard(event, false);
+  if (signal.aborted) return;
 
   if (!file) {
     if (data.html) {
-      await createHTML(api, appState, data.html, canvasPosition);
+      await createHTML(api, appState, data.html, canvasPosition, signal);
       // return this.addElementsFromMixedContentPaste(data.mixedContent, {
       //   isPlainPaste,
       //   sceneX,
@@ -233,16 +289,17 @@ export async function executePaste(
 
         // TODO: create bookmark asset
       } else if (string.startsWith('<svg') && string.endsWith('</svg>')) {
-        await createSVG(api, appState, string, canvasPosition);
+        await createSVG(api, appState, string, canvasPosition, signal);
       } else if (isLikelyMermaidSyntax(string)) {
         const pasted = await tryPasteMermaid(
           api,
           appState,
           string,
           canvasPosition,
+          signal,
         );
-        if (!pasted) {
-          await createText(api, appState, data.text, canvasPosition);
+        if (!pasted && !signal.aborted) {
+          await createText(api, appState, data.text, canvasPosition, signal);
         }
       } else {
         // const nonEmptyLines = data.text
@@ -250,7 +307,7 @@ export async function executePaste(
         // .split(/\n+/)
         // .map((s) => s.trim())
         // .filter(Boolean);
-        await createText(api, appState, data.text, canvasPosition);
+        await createText(api, appState, data.text, canvasPosition, signal);
       }
     } else if (data.elements) {
       const nodes = api.cloneNodes(data.elements);
@@ -272,10 +329,10 @@ export async function executePaste(
         }
       }
 
-      await updateAndSelectNodes(api, appState, nodes);
+      await updateAndSelectNodes(api, appState, nodes, { signal });
     }
   } else if (isSupportedImageFileType(file?.type)) {
-    await api.createImageFromFile(file, { position: canvasPosition });
+    await api.createImageFromFile(file, { position: canvasPosition, signal });
   }
 }
 
@@ -309,11 +366,22 @@ export class ContextMenu extends LitElement {
   @consume({ context: appStateContext, subscribe: true })
   appState: AppState;
 
-  @consume({ context: apiContext, subscribe: true })
-  api: ExtendedAPI;
+  private apiValue: ExtendedAPI;
 
-  @state()
-  private isClipboardEmpty = true;
+  @consume({ context: apiContext, subscribe: true })
+  get api() {
+    return this.apiValue;
+  }
+  set api(value: ExtendedAPI) {
+    if (this.apiValue === value) return;
+    this.releaseBinding();
+    this.apiValue = value;
+    this.requestUpdate();
+  }
+
+  private binding?: AbortController;
+  private overlay?: Overlay;
+  private overlayRequest?: object;
 
   private binded = false;
   private boundApi: ExtendedAPI | undefined;
@@ -324,18 +392,29 @@ export class ContextMenu extends LitElement {
   private lastPointerMovePosition: { x: number; y: number } | null = null;
 
   private handleExecuteAction = (event: CustomEvent) => {
+    const api = this.api;
+    const binding = this.binding;
+    if (
+      !binding ||
+      !this.isCurrentBinding(api, binding) ||
+      !this.isCurrentMenuEvent(event)
+    )
+      return;
     const value = (event.target as any).value;
     if (value === 'copy') {
-      executeCopy(this.api, this.appState);
+      executeCopy(api, api.getAppState());
     } else if (value === 'paste') {
       void executePaste(
-        this.api,
-        this.appState,
+        api,
+        api.getAppState(),
         undefined,
         this.lastContextMenuPosition,
-      ).catch((error: unknown) => console.error(error));
+        binding.signal,
+      ).catch((error: unknown) => {
+        if (this.isCurrentBinding(api, binding)) console.error(error);
+      });
     } else if (value === 'cut') {
-      void executeCut(this.api, this.api.getAppState());
+      void executeCut(api, api.getAppState(), undefined, binding.signal);
     } else if (value === 'bring-to-front') {
       this.executeBringToFront();
     } else if (value === 'bring-forward') {
@@ -358,6 +437,11 @@ export class ContextMenu extends LitElement {
   };
 
   private handleExport = (event: CustomEvent) => {
+    if (
+      !this.isCurrentBinding(this.api, this.binding) ||
+      !this.isCurrentMenuEvent(event)
+    )
+      return;
     const format = (event.target as any).value as ExportFormat;
     const nodes = this.api
       .getAppState()
@@ -370,20 +454,17 @@ export class ContextMenu extends LitElement {
     this.api.export({ format, nodes: allNodes });
   };
 
-  private contextMenuTemplate() {
-    const { layersSelected, contextMenuVisible } = this.appState;
-
-    if (document.hasFocus()) {
-      // check if clipboard is empty
-      readSystemClipboard().then((clipboard) => {
-        this.isClipboardEmpty = Object.keys(clipboard).length === 0;
-      });
-    }
+  private contextMenuTemplate(api: ExtendedAPI) {
+    const { contextMenuVisible } = api.getAppState();
+    const layersSelected = api.getAppState().layersSelected.filter((id) => {
+      const node = api.getNodeById(id);
+      return node && !node.isDeleted && api.getEntity(node);
+    });
 
     // Locked element or unselected element should also be included in the context menu
     // const { x, y } = this.lastContextMenuPosition;
-    // const canvasPosition = this.api.viewport2Canvas({ x, y });
-    // const [topmost] = this.api.elementsFromBBox(canvasPosition.x, canvasPosition.y, canvasPosition.x, canvasPosition.y, false);
+    // const canvasPosition = api.viewport2Canvas({ x, y });
+    // const [topmost] = api.elementsFromBBox(canvasPosition.x, canvasPosition.y, canvasPosition.x, canvasPosition.y, false);
 
     const isSelectedEmpty = layersSelected.length === 0;
     let bringForwardDisabled = false;
@@ -393,10 +474,8 @@ export class ContextMenu extends LitElement {
     let isGrouped = false;
 
     if (layersSelected.length === 1) {
-      const node = this.api.getNodeById(layersSelected[0]);
-      const children = this.api
-        .getSiblings(node)
-        .filter((child) => !child.has(UI));
+      const node = api.getNodeById(layersSelected[0]);
+      const children = api.getSiblings(node).filter((child) => !child.has(UI));
       const maxZIndex = Math.max(
         ...children.map((child) => child.read(ZIndex).value),
       );
@@ -431,7 +510,7 @@ export class ContextMenu extends LitElement {
               ${msg(str`Copy`)}
               <kbd slot="value">⌘C</kbd>
             </sp-menu-item>
-            <sp-menu-item ?disabled=${this.isClipboardEmpty} value="paste">
+            <sp-menu-item disabled value="paste">
               <sp-icon-paste slot="icon"></sp-icon-paste>
               ${msg(str`Paste`)}
               <kbd slot="value">⌘V</kbd>
@@ -442,13 +521,29 @@ export class ContextMenu extends LitElement {
               <kbd slot="value">⌘X</kbd>
             </sp-menu-item>
             <sp-menu-divider></sp-menu-divider>
-            <sp-menu-item ?disabled=${isSelectedEmpty} value="toggle-visibility">
-              ${when(isVisible, () => html`<sp-icon-visibility slot="icon"></sp-icon-visibility>`, () => html`<sp-icon-visibility-off slot="icon"></sp-icon-visibility-off>`)}
+            <sp-menu-item
+              ?disabled=${isSelectedEmpty}
+              value="toggle-visibility"
+            >
+              ${when(
+                isVisible,
+                () =>
+                  html`<sp-icon-visibility slot="icon"></sp-icon-visibility>`,
+                () =>
+                  html`<sp-icon-visibility-off
+                    slot="icon"
+                  ></sp-icon-visibility-off>`,
+              )}
               ${isVisible ? msg(str`Hide layer`) : msg(str`Show layer`)}
               <kbd slot="value">⌘H</kbd>
             </sp-menu-item>
             <sp-menu-item ?disabled=${isSelectedEmpty} value="toggle-lock">
-              ${when(isLocked, () => html`<sp-icon-lock-closed slot="icon"></sp-icon-lock-closed>`, () => html`<sp-icon-lock-open slot="icon"></sp-icon-lock-open>`)}
+              ${when(
+                isLocked,
+                () =>
+                  html`<sp-icon-lock-closed slot="icon"></sp-icon-lock-closed>`,
+                () => html`<sp-icon-lock-open slot="icon"></sp-icon-lock-open>`,
+              )}
               ${isLocked ? msg(str`Unlock layer`) : msg(str`Lock layer`)}
               <kbd slot="value">⌘L</kbd>
             </sp-menu-item>
@@ -490,12 +585,20 @@ export class ContextMenu extends LitElement {
               <kbd slot="value">⌥⌘[</kbd>
             </sp-menu-item>
             <sp-menu-divider></sp-menu-divider>
-            <sp-menu-item ?disabled=${isSelectedEmpty || isGrouped || layersSelected.length < 2} value="group">
+            <sp-menu-item
+              ?disabled=${isSelectedEmpty ||
+              isGrouped ||
+              layersSelected.length < 2}
+              value="group"
+            >
               <sp-icon-group slot="icon"></sp-icon-group>
               ${msg(str`Group`)}
               <kbd slot="value">⌘G</kbd>
             </sp-menu-item>
-            <sp-menu-item ?disabled=${isSelectedEmpty || !isGrouped} value="ungroup">
+            <sp-menu-item
+              ?disabled=${isSelectedEmpty || !isGrouped}
+              value="ungroup"
+            >
               <sp-icon-ungroup slot="icon"></sp-icon-ungroup>
               ${msg(str`Ungroup`)}
               <kbd slot="value">⌘⇧G</kbd>
@@ -542,95 +645,177 @@ export class ContextMenu extends LitElement {
   }
 
   private handleContextMenu = async (event: MouseEvent) => {
+    const api = this.api;
+    const binding = this.binding;
+    if (!binding || !this.isCurrentBinding(api, binding)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (!api.getAppState().contextMenuVisible) return;
 
+    this.closeMenu();
+    const request = {};
+    this.overlayRequest = request;
     this.lastContextMenuPosition = { x: event.clientX, y: event.clientY };
-
-    // Select the node first.
-    const { x: vx, y: vy } = this.api.client2Viewport(this.lastContextMenuPosition);
-    const { x: cx, y: cy } = this.api.viewport2Canvas({ x: vx, y: vy });
-    const nodes = this.api.elementsFromBBox(cx, cy, cx, cy, false).filter((node) => !node.has(UI));
-    if (nodes.length > 0) {
-      const node = this.api.getNodeByEntity(nodes[0]);
-      if (node) {
-        this.api.selectNodes([node]);
-        this.api.highlightNodes([node]);
+    try {
+      const viewport = api.client2Viewport(this.lastContextMenuPosition);
+      const { x, y } = api.viewport2Canvas(viewport);
+      const nodes = api
+        .elementsFromBBox(x, y, x, y, false)
+        .filter((node) => !node.has(UI));
+      if (nodes.length) {
+        const node = api.getNodeByEntity(nodes[0]);
+        if (node) {
+          api.selectNodes([node]);
+          if (!this.isCurrentBinding(api, binding)) return;
+          api.highlightNodes([node]);
+        }
       }
+      if (!this.isCurrentBinding(api, binding)) return;
+      // Start the read during the originating gesture, but apply availability
+      // only to the still-current overlay. Permission denial keeps Paste disabled.
+      const clipboard = document.hasFocus()
+        ? readSystemClipboard().then(
+            (data) => Object.keys(data).length === 0,
+            () => true,
+          )
+        : Promise.resolve(true);
+      const fragment = document.createDocumentFragment();
+      render(this.contextMenuTemplate(api), fragment);
+      const popover = fragment.querySelector('sp-popover')!;
+      const overlay = await openOverlay(popover, {
+        trigger: new VirtualTrigger(event.clientX, event.clientY),
+        placement: 'right-start',
+        offset: 0,
+        type: 'modal',
+      });
+      if (
+        !this.isCurrentBinding(api, binding) ||
+        this.overlayRequest !== request
+      ) {
+        this.closeOverlay(overlay);
+        return;
+      }
+      this.overlay = overlay;
+      overlay.addEventListener(
+        'sp-closed',
+        () => {
+          if (this.overlay === overlay) {
+            this.overlay = undefined;
+            this.overlayRequest = undefined;
+          }
+        },
+        { once: true },
+      );
+      this.renderRoot.appendChild(overlay);
+      void clipboard.then((empty) => {
+        if (
+          this.isCurrentBinding(api, binding) &&
+          this.overlayRequest === request &&
+          this.overlay === overlay
+        )
+          popover
+            .querySelector('sp-menu-item[value="paste"]')
+            ?.toggleAttribute('disabled', empty);
+      });
+    } catch (error) {
+      if (
+        this.isCurrentBinding(api, binding) &&
+        this.overlayRequest === request
+      )
+        console.error(error);
     }
-
-    const trigger = event.target as LitElement;
-    const virtualTrigger = new VirtualTrigger(
-      this.lastContextMenuPosition.x,
-      this.lastContextMenuPosition.y,
-    );
-    const fragment = document.createDocumentFragment();
-    render(this.contextMenuTemplate(), fragment);
-    const popover = fragment.querySelector('sp-popover') as HTMLElement;
-
-    const overlay = await openOverlay(popover, {
-      trigger: virtualTrigger,
-      placement: 'right-start',
-      offset: 0,
-      notImmediatelyClosable: true,
-      type: 'modal',
-    });
-    trigger.insertAdjacentElement('afterend', overlay as unknown as Element);
-
-    this.renderRoot.appendChild(overlay as unknown as Element);
   };
 
+  private isCurrentBinding(
+    api: ExtendedAPI,
+    binding: AbortController | undefined,
+  ) {
+    return (
+      !!binding &&
+      this.isConnected &&
+      this.api === api &&
+      this.boundApi === api &&
+      this.binding === binding &&
+      !binding.signal.aborted
+    );
+  }
+
+  private isCurrentMenuEvent(event: Event) {
+    return !!this.overlay && event.composedPath().includes(this.overlay);
+  }
+
+  private closeOverlay(overlay: Overlay) {
+    // Disable deferred native opening, then let connected overlays finish their
+    // close lifecycle so focus traps, root listeners and body scrolling release.
+    overlay.disabled = true;
+    overlay.dispose();
+    if (!overlay.hasUpdated) overlay.remove();
+  }
+
+  private closeMenu() {
+    this.overlayRequest = undefined;
+    const overlay = this.overlay;
+    this.overlay = undefined;
+    if (overlay) this.closeOverlay(overlay);
+  }
+
   private handleCopy = (event: ClipboardEvent) => {
-    const { layersSelected } = this.appState;
+    const api = this.api;
+    const binding = this.binding;
     if (
-      document.activeElement !== this.api.element ||
-      layersSelected.length === 0
-    ) {
+      !binding ||
+      !this.isCurrentBinding(api, binding) ||
+      document.activeElement !== api.element
+    )
       return;
-    }
-
-    executeCopy(this.api, this.appState, event);
-
+    const appState = api.getAppState();
+    if (!appState.layersSelected.length) return;
+    executeCopy(api, appState, event);
     event.preventDefault();
     event.stopPropagation();
   };
 
   private handleCut = (event: ClipboardEvent) => {
-    const { layersSelected } = this.api.getAppState();
+    const api = this.api;
+    const binding = this.binding;
     if (
-      document.activeElement !== this.api.element ||
-      layersSelected.length === 0
-    ) {
+      !binding ||
+      !this.isCurrentBinding(api, binding) ||
+      document.activeElement !== api.element
+    )
       return;
-    }
-
-    void executeCut(this.api, this.api.getAppState(), event);
-
+    const appState = api.getAppState();
+    if (!appState.layersSelected.length) return;
+    void executeCut(api, appState, event, binding.signal);
     event.preventDefault();
     event.stopPropagation();
   };
 
   private handlePaste = (event: ClipboardEvent) => {
-    if (document.activeElement !== this.api.element) {
+    const api = this.api;
+    const binding = this.binding;
+    if (
+      !binding ||
+      !this.isCurrentBinding(api, binding) ||
+      document.activeElement !== api.element
+    )
       return;
-    }
-
     void executePaste(
-      this.api,
-      this.appState,
+      api,
+      api.getAppState(),
       event,
       this.lastPointerMovePosition,
-    ).catch((error: unknown) => console.error(error));
-
+      binding.signal,
+    ).catch((error: unknown) => {
+      if (this.isCurrentBinding(api, binding)) console.error(error);
+    });
     event.preventDefault();
     event.stopPropagation();
   };
 
   private handleKeyDown = (event: KeyboardEvent) => {
     if (
-      !this.isConnected ||
-      !this.api ||
-      this.api !== this.boundApi ||
+      !this.isCurrentBinding(this.api, this.binding) ||
       document.activeElement !== this.api.element
     ) {
       return;
@@ -694,6 +879,7 @@ export class ContextMenu extends LitElement {
   };
 
   private handlePointerMove = (event: PointerEvent) => {
+    if (!this.isCurrentBinding(this.api, this.binding)) return;
     this.lastPointerMovePosition = { x: event.clientX, y: event.clientY };
   };
 
@@ -701,6 +887,7 @@ export class ContextMenu extends LitElement {
    * @see https://developer.mozilla.org/en-US/docs/Web/API/HTML_Drag_and_Drop_API/File_drag_and_drop#prevent_the_browsers_default_drag_behavior
    */
   private handleDragOver = (event: DragEvent) => {
+    if (!this.isCurrentBinding(this.api, this.binding)) return;
     event.preventDefault();
   };
 
@@ -708,13 +895,16 @@ export class ContextMenu extends LitElement {
    * @see https://github.com/excalidraw/excalidraw/blob/master/packages/excalidraw/components/App.tsx#L10242
    */
   private handleDrop = (event: DragEvent) => {
+    const api = this.api;
+    const binding = this.binding;
+    if (!binding || !this.isCurrentBinding(api, binding)) return;
     event.preventDefault();
-    void this.drop(event).catch((error: unknown) => console.error(error));
+    void this.drop(event, api, binding.signal).catch((error: unknown) => {
+      if (this.isCurrentBinding(api, binding)) console.error(error);
+    });
   };
 
-  private async drop(event: DragEvent) {
-    // Keep async preparation bound to the canvas that received this drop.
-    const api = this.api;
+  private async drop(event: DragEvent, api: ExtendedAPI, signal: AbortSignal) {
     const appState = api.getAppState();
 
     const canvasPosition = api.viewport2Canvas(
@@ -730,36 +920,42 @@ export class ContextMenu extends LitElement {
     const files = Array.from(event.dataTransfer.files);
     if (url) {
       try {
-        await api.createImageFromFile(url, { position: canvasPosition });
+        await api.createImageFromFile(url, {
+          position: canvasPosition,
+          signal,
+        });
         return;
       } catch (error) {
+        if (signal.aborted) return;
         console.error(error);
       }
     }
+    if (signal.aborted) return;
     if (text) {
       const trimmed = text.trim();
       if (
         isLikelyMermaidSyntax(trimmed) &&
-        (await tryPasteMermaid(
-          api,
-          appState,
-          trimmed,
-          canvasPosition,
-        ))
+        (await tryPasteMermaid(api, appState, trimmed, canvasPosition, signal))
       ) {
         return;
       }
-      await createText(api, appState, text, canvasPosition);
+      if (!signal.aborted)
+        await createText(api, appState, text, canvasPosition, signal);
       return;
     }
 
     for (const file of files) {
+      if (signal.aborted) return;
       if (isSupportedImageFileType(file.type)) {
         if (file.type === MIME_TYPES.svg) {
           const svg = await file.text();
-          await createSVG(api, appState, svg, canvasPosition);
+          if (signal.aborted) return;
+          await createSVG(api, appState, svg, canvasPosition, signal);
         } else {
-          await api.createImageFromFile(file, { position: canvasPosition });
+          await api.createImageFromFile(file, {
+            position: canvasPosition,
+            signal,
+          });
         }
       }
     }
@@ -822,15 +1018,17 @@ export class ContextMenu extends LitElement {
     const ids = [...api.getAppState().layersSelected];
     if (ids.length === 0) return;
 
-    void api.edit((editor) => {
-      const nodes = ids
-        .map((id) => editor.getNodeById(id))
-        .filter(
-          (node): node is SerializedNode =>
-            !!node && !node.isDeleted && !!editor.getEntity(node),
-        );
-      if (nodes.length > 0) update(editor, nodes);
-    }).catch((error: unknown) => console.error(error));
+    void api
+      .edit((editor) => {
+        const nodes = ids
+          .map((id) => editor.getNodeById(id))
+          .filter(
+            (node): node is SerializedNode =>
+              !!node && !node.isDeleted && !!editor.getEntity(node),
+          );
+        if (nodes.length > 0) update(editor, nodes);
+      })
+      .catch((error: unknown) => console.error(error));
   }
 
   private executeCrop() {
@@ -885,12 +1083,17 @@ export class ContextMenu extends LitElement {
     this.releaseBinding();
     const api = this.api;
     this.boundApi = api;
-    let destroyed = false;
+    const binding = new AbortController();
+    this.binding = binding;
     this.disposeBinding = api.onDestroy(() => {
-      destroyed = true;
-      this.releaseBinding();
+      binding.abort();
+      if (this.binding === binding) this.releaseBinding();
     });
-    if (destroyed) return;
+    if (binding.signal.aborted) {
+      this.disposeBinding?.();
+      this.disposeBinding = undefined;
+      return;
+    }
 
     const $canvas = api.getCanvasElement();
     this.boundCanvas = $canvas;
@@ -921,22 +1124,24 @@ export class ContextMenu extends LitElement {
   }
 
   private releaseBinding() {
-    this.disposeBinding?.();
+    const dispose = this.disposeBinding;
     this.disposeBinding = undefined;
+    this.binding?.abort();
+    this.binding = undefined;
     this.boundApi = undefined;
+    this.lastContextMenuPosition = null;
+    this.lastPointerMovePosition = null;
+    this.closeMenu();
+    dispose?.();
     const $canvas = this.boundCanvas;
     if (!$canvas || !this.binded) {
+      this.boundCanvas = null;
+      this.binded = false;
       return;
     }
 
-    $canvas.removeEventListener(
-      'contextmenu',
-      this.handleContextMenu,
-    );
-    $canvas.removeEventListener(
-      'pointermove',
-      this.handlePointerMove,
-    );
+    $canvas.removeEventListener('contextmenu', this.handleContextMenu);
+    $canvas.removeEventListener('pointermove', this.handlePointerMove);
     $canvas.removeEventListener('dragover', this.handleDragOver);
     $canvas.removeEventListener('drop', this.handleDrop);
     $canvas.removeEventListener('paste', this.handlePaste);

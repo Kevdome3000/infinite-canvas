@@ -1,3 +1,4 @@
+import { appearances, type Appearance, type CardTextures } from './appearance';
 import {
   API,
   App,
@@ -40,10 +41,10 @@ import {
 } from '@infinite-canvas-tutorial/ecs';
 import {
   edgePath,
+  indexGraph,
   type Graph,
   type View,
   type WorkflowNode,
-  type NodeKind,
 } from './graph';
 
 type Point = { x: number; y: number };
@@ -64,8 +65,20 @@ export interface FrameSample {
 
 export async function createEngine(
   element: HTMLCanvasElement,
-  textures: Record<NodeKind, string>,
+  textures: CardTextures,
+  appearance: Appearance = 'light',
 ) {
+  const themeState = (mode: Appearance) => ({
+    themeMode: mode === 'dark' ? ThemeMode.DARK : ThemeMode.LIGHT,
+    theme: {
+      mode: mode === 'dark' ? ThemeMode.DARK : ThemeMode.LIGHT,
+      colors: { light: appearances.light, dark: appearances.dark },
+    },
+  });
+  const releaseTextures = () =>
+    Object.values(textures)
+      .flatMap(Object.values)
+      .forEach((url) => URL.revokeObjectURL(url));
   let api: API;
   let disposed = false;
   let pendingLoadView: View | undefined;
@@ -116,11 +129,7 @@ export async function createEngine(
       api.createCamera({ x: 0, y: 0, zoom: 1 });
       api.setAppState({
         checkboardStyle: CheckboardStyle.DOTS,
-        themeMode: ThemeMode.DARK,
-        theme: {
-          mode: ThemeMode.DARK,
-          colors: { dark: { background: '#171b18', grid: '#21271f' } },
-        },
+        ...themeState(appearance),
       });
     }
   }
@@ -142,7 +151,7 @@ export async function createEngine(
     } catch (cleanupError) {
       console.error('Failed to release the unavailable renderer', cleanupError);
     }
-    Object.values(textures).forEach((url) => URL.revokeObjectURL(url));
+    releaseTextures();
     throw error;
   }
   // Measure completed engine frames, not an unrelated UI requestAnimationFrame.
@@ -166,7 +175,7 @@ export async function createEngine(
     width: node.width,
     height: node.height,
     zIndex: 2,
-    fills: [{ type: 'image', value: textures[node.kind] }],
+    fills: [{ type: 'image', value: textures[appearance][node.kind] }],
     editable: false,
   });
   const edge = (
@@ -180,7 +189,7 @@ export async function createEngine(
       d: edgePath(from, to),
       zIndex: 0,
       fills: [],
-      strokes: [{ type: 'solid', value: '#7d9870' }],
+      strokes: [{ type: 'solid', value: appearances[appearance].line }],
       strokeWidth: 1.7,
       strokeLinecap: 'round',
       editable: false,
@@ -204,6 +213,7 @@ export async function createEngine(
       }
   };
   let current: Graph | undefined;
+  let graphIndex: ReturnType<typeof indexGraph>;
   let selected: string | undefined;
   function selectionNode(node: WorkflowNode): SerializedNode {
     return {
@@ -216,7 +226,7 @@ export async function createEngine(
       height: node.height + 6,
       cornerRadius: 13,
       zIndex: 1,
-      fills: [{ type: 'solid', value: '#c8ee9c' }],
+      fills: [{ type: 'solid', value: appearances[appearance].brand }],
       editable: false,
     };
   }
@@ -290,12 +300,54 @@ export async function createEngine(
         ];
       });
     },
+    get appearance() {
+      return appearance;
+    },
+    async setAppearance(next: Appearance) {
+      if (disposed || appearance === next) return;
+      appearance = next;
+      await mutate((editor) => editor.setAppState(themeState(next)));
+      if (!current || disposed) return;
+      // Read live positions inside each queued batch, so ongoing pointer work
+      // cannot be overwritten by an earlier palette snapshot.
+      const graph = current;
+      for (let i = 0; i < graph.nodes.length; i += 128) {
+        if (disposed) return;
+        await mutate((editor) =>
+          updateNodes(editor, graph.nodes.slice(i, i + 128).map(card)),
+        );
+      }
+      for (let i = 0; i < graph.edges.length; i += 128) {
+        if (disposed) return;
+        await mutate((editor) =>
+          updateNodes(
+            editor,
+            graph.edges
+              .slice(i, i + 128)
+              .map((e) =>
+                edge(
+                  e.id,
+                  graphIndex.nodesById.get(e.from)!,
+                  graphIndex.nodesById.get(e.to)!,
+                ),
+              ),
+          ),
+        );
+      }
+      if (!disposed)
+        await mutate((editor) => {
+          const node = selected && graphIndex.nodesById.get(selected);
+          if (node) editor.updateNodes([selectionNode(node)]);
+        });
+    },
     async load(graph: Graph) {
+      if (disposed) return;
       const previous = current;
       const hadSelection = Boolean(selected);
       current = graph;
       selected = undefined;
-      const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+      graphIndex = indexGraph(graph);
+      const byId = graphIndex.nodesById;
       const nodes = [
         ...graph.edges.map((e) =>
           edge(e.id, byId.get(e.from)!, byId.get(e.to)!),
@@ -352,16 +404,16 @@ export async function createEngine(
       });
     },
     move(node: WorkflowNode) {
-      const byId = new Map(current!.nodes.map((n) => [n.id, n]));
-      // The UI may already hold a later pointer position. Keep the card and
-      // every attached curve on the same immutable queued movement snapshot.
-      byId.set(node.id, node);
-      const attached = current!.edges.filter(
-        (e) => e.from === node.id || e.to === node.id,
-      );
+      if (disposed) return Promise.resolve(false);
+      // Resolve the moved endpoint from this immutable queued snapshot, while
+      // other endpoints retain the UI's current positions. Do not replace the
+      // indexed live node with an older queued movement.
+      const endpoint = (id: string) =>
+        id === node.id ? node : graphIndex.nodesById.get(id)!;
+      const attached = graphIndex.edgesByNode.get(node.id) ?? [];
       const updates = [
         card(node),
-        ...attached.map((e) => edge(e.id, byId.get(e.from)!, byId.get(e.to)!)),
+        ...attached.map((e) => edge(e.id, endpoint(e.from), endpoint(e.to))),
         ...(selected === node.id ? [selectionNode(node)] : []),
       ];
       return mutate((editor) => updateNodes(editor, updates));
@@ -369,8 +421,10 @@ export async function createEngine(
     async dispose() {
       disposed = true;
       pendingLoadView = undefined;
+      graphIndex?.nodesById.clear();
+      graphIndex?.edgesByNode.clear();
       await app.exit();
-      Object.values(textures).forEach((url) => URL.revokeObjectURL(url));
+      releaseTextures();
     },
   };
 }
