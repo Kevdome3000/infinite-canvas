@@ -221,6 +221,9 @@ importers:
       vue-eslint-parser:
         specifier: ^9.4.3
         version: 9.4.3(eslint@9.39.5(jiti@2.6.1))
+      yjs:
+        specifier: ^13.6.20
+        version: 13.6.27
 
   packages/app:
     dependencies:
