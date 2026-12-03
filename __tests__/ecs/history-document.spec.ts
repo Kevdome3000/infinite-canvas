@@ -18,6 +18,7 @@ import {
   StrokeAttenuation,
   type API,
   type SerializedNode,
+  type RectSerializedNode,
 } from '../../packages/ecs/src';
 import { createDocumentWorld } from '../helpers/ecs-document';
 
@@ -533,4 +534,251 @@ it('ungroups a translated group without deleting its children, then restores it 
   await world.history(api, 'redo');
   expect(api.getNodeById('nested')).toBeUndefined();
   expect(api.getNodeById('b')).toMatchObject({ parentId: 'parent', x: 130 });
+});
+
+it('records an external nested mutation at a no-op edit boundary without a version bump', async () => {
+  const live = api.getNodeById('a') as RectSerializedNode;
+  const nonce = live.versionNonce;
+  (live.fills[0] as { value: string }).value = 'blue';
+  await world.edit(api, () => {});
+  expect(api.getNodeById('a').versionNonce).toBe(nonce);
+  expect(
+    api.exportIcDocument().elements.find((node) => node.id === 'a'),
+  ).toMatchObject({ fills: [{ value: 'blue' }] });
+  expect(api.getHistoryState().canUndo).toBe(true);
+  await world.history(api, 'undo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  await world.history(api, 'redo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+  expect(other.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expect(other.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+});
+
+it('includes an untracked mutation of another node in a known local edit', async () => {
+  await world.reset(api, [rect(), rect('b', { x: 90 })]);
+  const live = api.getNodeById('a') as RectSerializedNode;
+  const nonce = live.versionNonce;
+  (live.fills[0] as { value: string }).value = 'blue';
+  await world.edit(api, (editor) =>
+    editor.updateNode(editor.getNodeById('b'), { width: 70 }),
+  );
+  expect(api.getNodeById('a').versionNonce).toBe(nonce);
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+  expectWidth(70, 'b');
+  await world.history(api, 'undo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expectWidth(40, 'b');
+  expect(api.getHistoryState().canUndo).toBe(false);
+  await world.history(api, 'redo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+  expectWidth(70, 'b');
+  expectWidth(80, 'a', other);
+  expect(other.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+});
+
+it('detects a retained nested alias after an unrelated commit and a no-op commit', async () => {
+  await world.reset(api, [rect(), rect('b', { x: 90 })]);
+  const retained = (api.getNodeById('a') as RectSerializedNode).fills[0] as {
+    value: string;
+  };
+  await world.edit(api, (editor) =>
+    editor.updateNode(editor.getNodeById('b'), { width: 70 }),
+  );
+  await world.edit(api, () => {});
+  expect((api.getNodeById('a') as RectSerializedNode).fills[0]).toBe(retained);
+  retained.value = 'blue';
+  await world.edit(api, () => {});
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+  await world.history(api, 'undo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expectWidth(70, 'b');
+  await world.history(api, 'undo');
+  expectWidth(40, 'b');
+  expect(api.getHistoryState().canUndo).toBe(false);
+  await world.history(api, 'redo');
+  await world.history(api, 'redo');
+  expectWidth(70, 'b');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+  expect(other.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expect(other.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+});
+
+it.each(['subscribe', 'onchange', 'onNodesChange'] as const)(
+  'records a nested alias retained from %s after observation ends',
+  async (channel) => {
+    await world.reset(api, [rect(), rect('b', { x: 90 })]);
+    let retained: RectSerializedNode;
+    const observe = jest.fn((nodes: SerializedNode[]) => {
+      retained = nodes.find((node) => node.id === 'a') as RectSerializedNode;
+    });
+    let stop: () => void;
+    if (channel === 'subscribe') {
+      stop = api.subscribe(({ nodes }) => observe(nodes));
+    } else if (channel === 'onchange') {
+      api.onchange = ({ nodes }) => observe(nodes);
+      stop = () => {
+        api.onchange = undefined;
+      };
+    } else {
+      api.onNodesChange = observe;
+      stop = () => {
+        api.onNodesChange = undefined;
+      };
+    }
+    disposers.push(stop);
+    await world.edit(api, (editor) =>
+      editor.updateNode(editor.getNodeById('b'), { width: 70 }),
+    );
+    expect(observe).toHaveBeenCalledTimes(1);
+    stop();
+    await world.edit(api, () => {});
+    const nonce = retained!.versionNonce;
+    (retained!.fills[0] as { value: string }).value = 'blue';
+    await world.edit(api, () => {});
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(api.getNodeById('a').versionNonce).toBe(nonce);
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+    await world.history(api, 'undo');
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+    expectWidth(70, 'b');
+    await world.history(api, 'redo');
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+    expect(other.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+    expect(other.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+  },
+);
+
+it.each(['IC export', 'cloneNodes', 'updateNodes input'] as const)(
+  'keeps full recording for current nested aliases shared through %s',
+  async (channel) => {
+    await world.reset(api, [rect(), rect('b', { x: 90 })]);
+    let copy: RectSerializedNode;
+    if (channel === 'updateNodes input') {
+      copy = rect() as RectSerializedNode;
+      await world.edit(api, (editor) => editor.updateNodes([copy]));
+      api.clearHistory();
+    } else if (channel === 'IC export') {
+      copy = api
+        .exportIcDocument()
+        .elements.find((node) => node.id === 'a') as RectSerializedNode;
+    } else {
+      copy = api.cloneNodes([api.getNodeById('a')])[0] as RectSerializedNode;
+    }
+    const live = api.getNodeById('a') as RectSerializedNode;
+    expect(copy).not.toBe(live);
+    expect(copy.fills).toBe(live.fills);
+    expect(copy.id === live.id).toBe(channel !== 'cloneNodes');
+    copy.width = 999;
+    expectWidth(40);
+    await world.edit(api, (editor) =>
+      editor.updateNode(editor.getNodeById('b'), { width: 70 }),
+    );
+    await world.edit(api, () => {});
+    (copy.fills[0] as { value: string }).value = 'blue';
+    await world.edit(api, () => {});
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+    await world.history(api, 'undo');
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+    expectWidth(70, 'b');
+    await world.history(api, 'redo');
+    expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'blue' }] });
+    expectWidth(80, 'a', other);
+    expect(other.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+  },
+);
+
+it('detaches received replacement records without treating later mutable API views as owned', async () => {
+  const received = [rect(), rect('b', { x: 90 })];
+  await world.edit(api, (editor) => editor.replaceDocument(received), 'NEVER');
+  api.clearHistory();
+  (received[0] as RectSerializedNode).fills[0] = {
+    type: 'solid',
+    value: 'blue',
+  };
+  received[0].width = 999;
+  await world.edit(api, () => {});
+  expectWidth(40);
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expect(api.getHistoryState()).toEqual({ canUndo: false, canRedo: false });
+  // The input was detached, but a later public view still exposes the live node.
+  const borrowed = api
+    .getNodes()
+    .find((node) => node.id === 'a') as RectSerializedNode;
+  (borrowed.fills[0] as { value: string }).value = 'green';
+  await world.edit(api, () => {});
+  expect(api.getHistoryState().canUndo).toBe(true);
+  await world.history(api, 'undo');
+  expect(api.getNodeById('a')).toMatchObject({ fills: [{ value: 'red' }] });
+  expectWidth(80, 'a', other);
+});
+
+it('projects document IDs in order without lending records or a live ID array', async () => {
+  await world.reset(api, [rect(), rect('b'), rect('c')]);
+  const before = structuredClone(api.exportIcDocument());
+  const ids = api.getNodeIds();
+  expect(ids).toEqual(api.getNodes().map((node) => node.id));
+  expect(ids).toEqual(['a', 'b', 'c']);
+  ids.splice(0, ids.length, 'invented');
+  expect(api.getNodeIds()).toEqual(['a', 'b', 'c']);
+  expect(api.exportIcDocument()).toEqual(before);
+  expect(other.getNodeIds()).toEqual(['a']);
+  await world.edit(api, (editor) => editor.deleteNodesById(['b']));
+  expect(api.getNodeIds()).toEqual(['a', 'c']);
+  expect(ids).toEqual(['invented']);
+  await world.history(api, 'undo');
+  expect(api.getNodeIds()).toEqual(api.getNodes().map((node) => node.id));
+  expect(api.getNodeIds().sort()).toEqual(['a', 'b', 'c']);
+  await world.history(api, 'redo');
+  expect(api.getNodeIds()).toEqual(['a', 'c']);
+  expect(other.getNodeIds()).toEqual(['a']);
+});
+
+it('resolves Entity IDs directly, retaining object lookup compatibility and canvas isolation', async () => {
+  const expected = api.getEntity(api.getNodeById('a'));
+  const otherEntity = other.getEntity('a');
+  const read = jest.spyOn(api, 'getNodes').mockImplementation(() => {
+    throw new Error('Entity ID lookup must not scan the document');
+  });
+  try {
+    expect(api.getEntity('a').isSame(expected)).toBe(true);
+    expect(api.getEntity('a').isSame(otherEntity)).toBe(false);
+    expect(api.getEntity('missing')).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    read.mockRestore();
+  }
+  await world.edit(api, (editor) => editor.deleteNodesById(['a']));
+  expect(api.getEntity('a')).toBeUndefined();
+  expect(other.getEntity('a').read(Rect).width).toBe(80);
+  await world.history(api, 'undo');
+  expect(api.getEntity('a').read(Rect).width).toBe(40);
+  expect(api.getEntity(api.getNodeById('a')).isSame(api.getEntity('a'))).toBe(
+    true,
+  );
+  await world.history(api, 'redo');
+  expect(api.getEntity('a')).toBeUndefined();
+});
+
+it('projects replacement and empty documents through the existing getter dispatch', async () => {
+  await world.edit(
+    api,
+    (editor) => editor.replaceDocument([rect('replacement')]),
+    'NEVER',
+  );
+  expect(api.getNodeIds()).toEqual(['replacement']);
+  expect(api.getEntity('a')).toBeUndefined();
+  expect(api.getEntity('replacement').read(Rect).width).toBe(40);
+  await world.edit(api, (editor) => editor.replaceDocument([]), 'NEVER');
+  expect(api.getNodeIds()).toEqual([]);
+  expect(api.getEntity('replacement')).toBeUndefined();
+  const read = jest
+    .spyOn(api, 'getNodes')
+    .mockReturnValue([rect('custom-view')]);
+  try {
+    expect(api.getNodeIds()).toEqual(['custom-view']);
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    read.mockRestore();
+  }
+  expect(other.getNodeIds()).toEqual(['a']);
 });

@@ -1,4 +1,8 @@
 import {
+  observeSnapshotValues,
+  decodeSnapshotValues,
+} from '../browser/fixtures/snapshot-value-capture';
+import {
   type SerializedNode,
   type RectSerializedNode,
   getDefaultAppState,
@@ -374,4 +378,97 @@ it('preserves old order and tombstone identity when reordered inputs also add an
   expect(previous.elements.get('b')).toMatchObject({ x: 10 });
   expect(next.elements.get('deleted')).toBe(previous.elements.get('deleted'));
   expect(next.meta.didElementsChange).toBe(true);
+});
+
+it('uses Map keys rather than record ids and owns nested unversioned edits', () => {
+  const live = rect({
+    id: 'record-id',
+    fills: [{ type: 'solid', value: 'red' }],
+  });
+  const previous = Snapshot.empty().maybeClone(
+    new Map([['map-key', live]]),
+    undefined,
+  );
+  (live.fills[0] as { value: string }).value = 'blue';
+  const next = previous.maybeClone(new Map([['map-key', live]]), undefined);
+  expect([...next.elements.keys()]).toEqual(['map-key']);
+  expect(next.elements.get('map-key').id).toBe('record-id');
+  expect(
+    (previous.elements.get('map-key') as RectSerializedNode).fills[0],
+  ).toMatchObject({ value: 'red' });
+  (live.fills[0] as { value: string }).value = 'green';
+  expect(
+    (next.elements.get('map-key') as RectSerializedNode).fills[0],
+  ).toMatchObject({ value: 'blue' });
+});
+
+it('acquires exact ECS nested input values before snapshot comparison', () => {
+  const live = rect({ fills: [{ type: 'solid', value: 'red' }] });
+  const previous = Snapshot.empty().maybeClone(map(live), undefined);
+  (live.fills[0] as { value: string }).value = 'blue';
+  const observer = observeSnapshotValues(Snapshot.prototype);
+  try {
+    previous.maybeClone(map(live), undefined);
+  } finally {
+    expect(observer.dispose()).toBe(true);
+  }
+  const capture = observer.captures[0];
+  const [old, incoming] = decodeSnapshotValues(capture.graph) as [
+    Array<[string, RectSerializedNode]>,
+    Array<[string, RectSerializedNode]>,
+  ];
+  (live.fills[0] as { value: string }).value = 'green';
+  expect(old[0][1].fills[0]).toMatchObject({ value: 'red' });
+  expect(incoming[0][1].fills[0]).toMatchObject({ value: 'blue' });
+  expect(capture.changedIds).toEqual(['a']);
+});
+it('acquires unchanged ECS snapshot aliases without inventing a clone', () => {
+  const previous = Snapshot.empty().maybeClone(map(rect()), undefined);
+  const observer = observeSnapshotValues(Snapshot.prototype);
+  try {
+    expect(previous.maybeClone(previous.elements, undefined)).toBe(previous);
+  } finally {
+    expect(observer.dispose()).toBe(true);
+  }
+  const [old, incoming] = decodeSnapshotValues(observer.captures[0].graph) as [
+    Array<[string, RectSerializedNode]>,
+    Array<[string, RectSerializedNode]>,
+  ];
+  expect(old[0][1]).toBe(incoming[0][1]);
+  expect(observer.captures[0].changedIds).toEqual([]);
+});
+
+it('compares against mutable previous ECS snapshots even when the live source has not changed', () => {
+  const live = rect({ fills: [{ type: 'solid', value: 'red' }] });
+  const previous = Snapshot.empty().maybeClone(map(live), undefined);
+  const old = previous.elements.get('a') as RectSerializedNode;
+  (old.fills[0] as { value: string }).value = 'blue';
+  const next = previous.maybeClone(map(live), undefined);
+  expect(next).not.toBe(previous);
+  expect(next.meta.didElementsChange).toBe(true);
+  expect(next.elements.get('a')).toEqual(live);
+  expect(next.elements.get('a')).not.toBe(live);
+  expect((next.elements.get('a') as RectSerializedNode).fills).not.toBe(
+    live.fills,
+  );
+  expect(old.fills[0]).toMatchObject({ value: 'blue' });
+});
+
+it('retains ECS structured cloning and repeated change signals for a nested NaN', () => {
+  const live = rect({ fills: [{ type: 'solid', value: 'red', opacity: NaN }] });
+  const previous = Snapshot.empty().maybeClone(map(live), undefined);
+  const next = previous.maybeClone(map(live), undefined);
+  const repeated = next.maybeClone(map(live), undefined);
+  for (const [before, after] of [
+    [previous, next],
+    [next, repeated],
+  ]) {
+    expect(after).not.toBe(before);
+    expect(after.meta.didElementsChange).toBe(true);
+    expect(after.elements.get('a')).not.toBe(before.elements.get('a'));
+    expect(
+      (after.elements.get('a') as RectSerializedNode).fills[0].opacity,
+    ).toBeNaN();
+  }
+  expect(live.fills[0].opacity).toBeNaN();
 });

@@ -292,3 +292,24 @@ healthy peer, per-canvas and shared context failure, and actual pixels.
 The ECS readiness promise is opt-in. It does not replace the consumer
 rendered-frame check. Benchmark measurements carried in upstream docs are
 upstream evidence, not a local performance claim.
+
+## December 3 frozen source reconciliation
+
+This review merges upstream `5749dcb5f2f368fe64c6dddc35563c3d43993cd6`
+from the prior fork candidate `3309bd810e3625696380d23e280652a725b5d3e5`.
+It retains the fork's retired Core and lesson boundary, default renderer
+settings, and same-parent/history repairs. The new geometry, snapshot and
+document-projection behavior is adopted for ECS. Mixed renderer probes reject
+Core and retain the supported ECS assertions; Core-only tests are not passing
+fork tests. No deployment lane is reactivated.
+
+The dependency reconciliation retains the fork's Canvas 3 and Handlebars
+overrides, adopts the upstream tar 8 compatibility patch and dependency updates,
+and regenerates the lockfile with pnpm 9.15.9. Upstream audit suppressions are
+not imported. No candidate npm audit was run.
+
+Scoped local checks and exact source provenance are recorded in the December 3
+continuation of the existing daily sync run. This source checkpoint is not
+full coverage, native acceptance, security clearance, publication or integration.
+The consumer must reconcile its own patches and pin this exact tested engine
+candidate before acceptance.

@@ -15,6 +15,12 @@
     "../../scripts/idle-rendering.bench.spec.ts",
     "../../playwright.idle-rendering-bench.config.ts",
     "../../scripts/camera-replay.bench.spec.ts",
-    "../../playwright.camera-replay-bench.config.ts"
+    "../../playwright.camera-replay-bench.config.ts",
+    "../../scripts/sdf-quad-probe.bench.spec.ts",
+    "../../playwright.sdf-quad-probe.config.ts",
+    "../../scripts/workflow-completed-drag.bench.spec.ts",
+    "../../playwright.workflow-completed-drag-bench.config.ts",
+    "../../scripts/workflow-snapshot-values.bench.spec.ts",
+    "../../playwright.snapshot-values.config.ts"
   ]
 }

@@ -505,6 +505,29 @@ async function paintText(index: number, color: string, opacity = 1) {
   }
   return state();
 }
+// Correctness-only edit of one full Path and one Polyline; excludes full Text
+// buffer updates from the paint geometry ownership contract.
+async function paintGeometry(color: string, strokeWidth?: number) {
+  const { collectPaintGeometryBuilds } = await import('./paint-geometry-probe');
+  return collectPaintGeometryBuilds(backend, async () => {
+    const indices = ['polyline', 'path'].map(type => nodes.findIndex(n => n.type === type));
+    if (indices.some(i => i < 0)) throw new Error('Geometry paint fixture is missing a shape');
+    const updated = indices.map(i => {
+      const node = nodes[i];
+      const paint = [{ type: 'solid' as const, value: color }];
+      const next = node.type === 'polyline'
+        ? { ...node, strokes: paint, ...(strokeWidth === undefined ? {} : { strokeWidth }) }
+        : { ...node, fills: paint };
+      nodes[i] = next;
+      return next;
+    });
+    probe.reset();
+    await api!.edit(e => e.updateNodes(updated), { capture: 'NEVER' });
+    await settleECSFrames(api!, 3);
+    return { ...state(), native: probe.snapshot() };
+  });
+}
+
 async function textPresence(mode: 'hidden' | 'culled' | 'visible') {
   const textNodes = nodes.filter((n) => n.type === 'text');
   {
@@ -811,6 +834,7 @@ const harness = {
   reorderText,
   textOrder,
   paintText,
+  paintGeometry,
   textPresence,
   textPicking,
   textScenario,
