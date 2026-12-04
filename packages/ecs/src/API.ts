@@ -750,6 +750,11 @@ export class API {
     return this.stateManagement.getNodes();
   }
 
+  /** Detached mutable view of current nodes; does not record or certify ownership. */
+  getNodesSnapshot(): SerializedNode[] {
+    return structuredClone(this.getNodes());
+  }
+
   /** Document IDs in document order, without exposing mutable node records. */
   getNodeIds(): string[] {
     return this.getNodes().map((node) => node.id);
@@ -3284,12 +3289,16 @@ export class API {
     const previous = this.#store.snapshot;
     const updateSnapshot =
       captureUpdateAction === CaptureUpdateAction.NEVER || previous.isEmpty();
+    // Public input getters can throw. Prepare before scheduling so a failed
+    // record cannot leave an IMMEDIATELY action for a later NEVER edit.
+    const elements = arrayToMap(this.getNodes());
+    const appState = this.getAppState();
     if (updateSnapshot) {
       this.#store.shouldUpdateSnapshot();
     } else {
       this.#store.shouldCaptureIncrement();
     }
-    this.#store.commit(arrayToMap(this.getNodes()), this.getAppState());
+    this.#store.commit(elements, appState);
     const next = this.#store.snapshot;
     if (
       updateSnapshot &&

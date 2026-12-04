@@ -68,6 +68,12 @@ jobs:
       # above includes glyph pooling, font-state and atlas lifecycle contracts;
       # Core-only reference tests are unsupported, not passing.
 
+      - name: Check owned snapshot replay types
+        run: pnpm exec tsc -p scripts/tsconfig.owned-snapshot-replay.json
+
+      - name: Smoke test owned snapshot replay
+        run: node scripts/owned-snapshot-smoke.mjs
+
       - name: Coveralls
         uses: coverallsapp/github-action@master
         with:
