@@ -297,3 +297,19 @@ Stop if private access cannot be bounded, transitions differ, fallback dominates
 useful operations, or ownership/copy costs erase repeatable benefit. Preserve
 failed captures and the baseline. User-observed smooth interaction at 2400 nodes
 is valuable context; it does not replace matched measurements for a new mode.
+
+## Prepared-input entry implementation
+
+The [private prepared-record entry](private-prepared-record.md) now separates
+legacy public preparation and explicit NEVER notification from the actual API
+Store commit. Synchronous capture notifications inside Store.commit remain
+unchanged; this is not a callback-free entry.
+Private construction, authoritative storage, closed commands and ownership
+qualification remain subsequent work; the shipped constructor still uses the
+original full-comparison path.
+
+The [explicit node-write source entry](private-node-write-source.md) is the next
+prerequisite. Single and batch writes now take explicit node-list access inside
+runtime-private methods while preserving legacy dispatch. Lower-level mutation
+and presentation helpers still receive the legacy API; private construction and
+closed handoffs remain necessary before source qualification.
