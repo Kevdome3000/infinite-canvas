@@ -1,4 +1,6 @@
 import { downloadBlob } from './utils/download-blob';
+import { registerAPIWorldExit } from './api-world-exit';
+import { registerSystemStateRead } from './api-system-state';
 import { CanvasInitialization } from './resources/CanvasInitialization';
 import { Entity, type ComponentType } from '@lastolivegames/becsy';
 import { hitTestTextPath } from './utils/glyph/measure-text-path';
@@ -160,13 +162,15 @@ import {
   getComputedInheritGroupWireMap,
   INHERITABLE_GROUP_WIRE_KEYS,
 } from './utils/inherit-group-wire';
+import { History, safeAddComponent, safeRemoveComponent } from './history';
 import {
-  History,
-  mutateElement,
-  syncInheritedPresentation,
-  safeAddComponent,
-  safeRemoveComponent,
-} from './history';
+  mutateElementWithAccess,
+  syncInheritedPresentationWithAccess,
+} from './history/ElementsChange';
+import type {
+  ElementMutationAccess,
+  PresentationAccess,
+} from './history/mutation-access';
 import {
   drawDotsGrid,
   drawLinesGrid,
@@ -347,10 +351,14 @@ export type Mesh3DLayerRegistration = Mesh3DLayer & {
 };
 
 /** Internal node-list access only. This does not close lower-level API callbacks. */
-type NodeWriteSource = Pick<
-  API,
-  'getNodes' | 'setNodes' | 'getAppState' | 'updateNode'
->;
+type NodeWriteSource = Pick<API, 'getNodes' | 'setNodes' | 'getAppState'> & {
+  // Batch dispatch uses exactly these three arguments, including overridden methods.
+  updateNode(
+    node: SerializedNode,
+    diff: Partial<SerializedNode> | undefined,
+    updateAppState: boolean,
+  ): void;
+};
 
 /**
  * Expose the API to the outside world.
@@ -388,6 +396,32 @@ export class API {
   #initialization?: CanvasInitialization;
   #scope = new ResourceScope();
   #activeImageTasks = 0;
+
+  // Legacy dispatch remains late-bound. These private facets own no document data.
+  #legacyMutationAccess: ElementMutationAccess = {
+    getAppState: () => this.getAppState(),
+    getNodes: () => this.getNodes(),
+    getCommands: () => this.getCommands(),
+    getNodeById: (id) => this.getNodeById(id),
+    getEntity: (node) => this.getEntity(node),
+    getCamera: () => this.getCamera(),
+    runAtNextTick: (fn) => this.runAtNextTick(fn),
+    getNodeByEntity: (entity) => this.getNodeByEntity(entity),
+    deselectNodes: (nodes) => this.deselectNodes(nodes),
+    unhighlightNodes: (nodes) => this.unhighlightNodes(nodes),
+  };
+  #legacyPresentationAccess: PresentationAccess = {
+    getAppState: this.#legacyMutationAccess.getAppState,
+    getNodes: this.#legacyMutationAccess.getNodes,
+    getCommands: this.#legacyMutationAccess.getCommands,
+  };
+  #legacyNodeWriteSource: NodeWriteSource = {
+    getNodes: this.#legacyMutationAccess.getNodes,
+    getAppState: this.#legacyMutationAccess.getAppState,
+    setNodes: (nodes) => this.setNodes(nodes),
+    updateNode: (node, diff, updateAppState) =>
+      this.updateNode(node, diff, updateAppState),
+  };
   #subscribers = new Set<
     (snapshot: CanvasSnapshot, changes: CanvasChanges) => void
   >();
@@ -402,6 +436,14 @@ export class API {
     private readonly stateManagement: StateManagement,
     private readonly commands: Commands,
   ) {
+    // Resolve legacy overrides at each read, with the original API receiver.
+    // One callback per API; no AppState copy or retained borrowed state.
+    registerSystemStateRead(this, (key) => this.getAppState()[key]);
+    registerAPIWorldExit(this, () => {
+      if (this.#destroyed) return;
+      this.#retireWork();
+      this.#scope.dispose();
+    });
     this.#store.onStoreIncrementEmitter.on(StoreIncrementEvent, (event) => {
       this.#history.record(event.elementsChange, event.appStateChange);
 
@@ -944,7 +986,7 @@ export class API {
    */
   #mergeSceneWithBatchForEdgeLookup(
     batch: SerializedNode[],
-    source: NodeWriteSource = this,
+    source: NodeWriteSource = this.#legacyNodeWriteSource,
   ): SerializedNode[] {
     const merged = new Map<string, SerializedNode>();
     for (const n of source.getNodes()) {
@@ -2335,7 +2377,8 @@ export class API {
   #refreshInheritedPresentation(
     batch: SerializedNode[],
     initializedIds: ReadonlySet<string> = new Set(),
-    source: NodeWriteSource = this,
+    source: NodeWriteSource = this.#legacyNodeWriteSource,
+    presentation: PresentationAccess = this.#legacyPresentationAccess,
   ) {
     const scene = this.#mergeSceneWithBatchForEdgeLookup(batch, source);
     const affected = new Set(batch.map((node) => node.id));
@@ -2363,11 +2406,11 @@ export class API {
         continue;
       const entity = this.#idEntityMap.get(node.id)?.id();
       if (entity)
-        syncInheritedPresentation(
+        syncInheritedPresentationWithAccess(
           entity,
           node,
           inherited.get(node.id) ?? {},
-          this,
+          presentation,
         );
     }
   }
@@ -2382,7 +2425,15 @@ export class API {
     skipOverrideKeys: string[] = [],
   ) {
     assertSupportedLayoutNodes(diff ? [node, diff] : [node]);
-    this.#updateNode(node, diff, updateAppState, skipOverrideKeys, this);
+    this.#updateNode(
+      node,
+      diff,
+      updateAppState,
+      skipOverrideKeys,
+      this.#legacyNodeWriteSource,
+      this.#legacyMutationAccess,
+      this.#legacyPresentationAccess,
+    );
   }
 
   #updateNode(
@@ -2391,6 +2442,8 @@ export class API {
     updateAppState: boolean,
     skipOverrideKeys: string[],
     source: NodeWriteSource,
+    mutation: ElementMutationAccess,
+    presentation: PresentationAccess,
   ) {
     const entity = this.#idEntityMap.get(node.id)?.id();
     const nodes = source.getNodes();
@@ -2434,12 +2487,12 @@ export class API {
         ]);
       }
     } else {
-      const updated = mutateElement(
+      const updated = mutateElementWithAccess(
         entity,
         node,
         diff ?? node,
         skipOverrideKeys,
-        this,
+        mutation,
       );
 
       this.commands.execute();
@@ -2463,7 +2516,12 @@ export class API {
         'stroke' in patch ||
         'strokeOpacity' in patch)
     ) {
-      this.#refreshInheritedPresentation([node], undefined, source);
+      this.#refreshInheritedPresentation(
+        [node],
+        undefined,
+        source,
+        presentation,
+      );
     }
   }
 
@@ -2475,13 +2533,19 @@ export class API {
    */
   updateNodes(nodes: SerializedNode[], updateAppState = true) {
     assertSupportedLayoutNodes(nodes);
-    this.#updateNodes(nodes, updateAppState, this);
+    this.#updateNodes(
+      nodes,
+      updateAppState,
+      this.#legacyNodeWriteSource,
+      this.#legacyPresentationAccess,
+    );
   }
 
   #updateNodes(
     nodes: SerializedNode[],
     updateAppState: boolean,
     source: NodeWriteSource,
+    presentation: PresentationAccess,
   ) {
     if (!nodes.length) return;
     const initializedIds = new Set(
@@ -2555,7 +2619,12 @@ export class API {
       this.#updatingNodes = wasUpdatingNodes;
     }
     if (!wasUpdatingNodes)
-      this.#refreshInheritedPresentation(nodes, initializedIds, source);
+      this.#refreshInheritedPresentation(
+        nodes,
+        initializedIds,
+        source,
+        presentation,
+      );
   }
 
   /**
@@ -3896,11 +3965,8 @@ export class API {
     return canvas;
   }
 
-  /**
-   * Tear down this canvas instance (scene nodes, camera, and canvas entity).
-   */
-  destroy() {
-    if (this.#destroyed) return;
+  /** Retire API-owned work without deleting World-owned entities. */
+  #retireWork() {
     this.#destroyed = true;
     this.#initialization?.cancel();
     this.#pendingCameraView = undefined;
@@ -3910,6 +3976,14 @@ export class API {
     this.#afterDeleteTasks.dispose();
     this.cancelLandmarkAnimation();
     this.capabilities.dispose();
+  }
+
+  /**
+   * Tear down this canvas instance (scene nodes, camera, and canvas entity).
+   */
+  destroy() {
+    if (this.#destroyed) return;
+    this.#retireWork();
     try {
       this.#scope.dispose();
     } finally {
